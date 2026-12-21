@@ -1,0 +1,119 @@
+# The cluster side of offload: a namespace, a priority class, a quota, a service account that can only manage Jobs,
+# exec into their pods and read their logs and events in this namespace, and a network policy for build pods.
+# Build pods run as the image's user with no service account token, so the namespace can enforce `baseline`.
+#
+#   kubectl apply -f deploy/kubernetes.yml
+#   kubectl label node <node>... offload/build=true
+#
+# Optionally taint dedicated build nodes so nothing else lands there; jobs tolerate it by default:
+#   kubectl taint node <node> offload/build=dedicated:NoSchedule
+#
+# The README shows how to write the client's kubeconfig from the token Secret below.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: offload
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: baseline
+---
+# Everything else preempts builds; builds never preempt anything.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: offload-build
+value: -10
+preemptionPolicy: Never
+globalDefault: false
+description: Build jobs run on spare capacity and yield to everything else.
+---
+# Example pool: two builds at the default memory request. Size this to your build nodes.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: offload
+  namespace: offload
+spec:
+  hard:
+    requests.memory: 12Gi
+    limits.memory: 12Gi
+    pods: "2"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: offload
+  namespace: offload
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: offload-token
+  namespace: offload
+  annotations:
+    kubernetes.io/service-account.name: offload
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: offload
+  namespace: offload
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: offload
+  namespace: offload
+subjects:
+  - kind: ServiceAccount
+    name: offload
+    namespace: offload
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: offload
+---
+# Requires NetworkPolicy enforcement. The IPv4 exclusions cover RFC 1918, not link-local addresses.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: offload
+  namespace: offload
+spec:
+  podSelector:
+    matchLabels:
+      app: offload
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16

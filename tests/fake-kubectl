@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# A stand-in for kubectl in offload's tests ($KUBECTL). The "pod" is a directory, $FAKE_KUBECTL_DIR/work, new per job, and
+# `exec` runs its command on this machine with OFFLOAD_WORKDIR pointing there.
+#
+# State, all under $FAKE_KUBECTL_DIR: calls (one line per call), job (name), deleted (jobs deleted), running (touched
+# when the command starts), preempted (the pod is gone), memory.events (oom_kill counter).
+# Knobs: FAKE_PENDING_POLLS=N (the pod is unschedulable for the first N polls), FAKE_PREEMPT_ONCE=1 (the first
+# command run loses its pod), FAKE_DROP=1 (the command's stream breaks), FAKE_OOM=1 (memory.events shows a kill).
+set -u
+d=${FAKE_KUBECTL_DIR:?FAKE_KUBECTL_DIR is not set}
+mkdir -p "$d/tmp"
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --kubeconfig | --context | -n) shift 2 ;;
+    *) break ;;
+  esac
+done
+verb=$1
+shift
+echo "$verb $*" >> "$d/calls"
+
+case $verb in
+  create)
+    cat > "$d/job.json"
+    jq -r .metadata.name "$d/job.json" > "$d/job"
+    rm -f "$d/preempted"
+    rm -rf "$d/work"
+    ;;
+  get)
+    name=$(cat "$d/job")
+    if [ -e "$d/preempted" ]; then
+      echo '{"items":[]}'
+      exit 0
+    fi
+    n=$(cat "$d/polls" 2> /dev/null || echo 0)
+    echo $((n + 1)) > "$d/polls"
+    if [ "$n" -lt "${FAKE_PENDING_POLLS:-0}" ]; then
+      jq -n --arg n "$name-pod" '{items: [{metadata: {name: $n}, status: {phase: "Pending", conditions: [
+        {type: "PodScheduled", status: "False", reason: "Unschedulable",
+         message: "0/3 nodes are available: insufficient memory."}]}}]}'
+    else
+      jq -n --arg n "$name-pod" '{items: [{metadata: {name: $n}, status: {phase: "Running", conditions: []}}]}'
+    fi
+    ;;
+  delete)
+    echo "$*" >> "$d/deleted"
+    ;;
+  exec)
+    [ "${1:-}" != -i ] || shift
+    shift # the pod
+    [ "${1:-}" != -- ] || shift
+    if [ "$1" = cat ]; then
+      if [ -n "${FAKE_OOM:-}" ]; then echo "oom_kill 1"; else echo "oom_kill 0"; fi
+      exit 0
+    fi
+    export OFFLOAD_WORKDIR="$d/work" TMPDIR="$d/tmp"
+    # `sh -c SCRIPT sh COMMAND...` is the command; the receive and result scripts have no extra arguments.
+    if [ $# -gt 4 ]; then
+      touch "$d/running"
+      if [ -n "${FAKE_PREEMPT_ONCE:-}" ] && [ ! -e "$d/preempt_done" ]; then
+        touch "$d/preempted" "$d/preempt_done"
+        echo 'Error from server (NotFound): pods "gone" not found' >&2
+        exit 1
+      fi
+      if [ -n "${FAKE_DROP:-}" ]; then
+        echo 'error: lost connection to pod' >&2
+        exit 1
+      fi
+    fi
+    "$@"
+    rc=$?
+    [ "$rc" -eq 0 ] || echo "command terminated with exit code $rc" >&2
+    exit "$rc"
+    ;;
+  *)
+    echo "fake-kubectl: unsupported: $verb $*" >&2
+    exit 2
+    ;;
+esac

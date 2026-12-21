@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# A stand-in for ssh in offload's tests ($OFFLOAD_SSH). The "Mac" is this machine with HOME set to
+# $FAKE_SSH_DIR/home; the remote command string runs under `sh -c`, as sshd runs it under the login shell.
+#
+# State, all under $FAKE_SSH_DIR: calls (one line per call: the host), home (the remote $HOME), running (touched when
+# the user's command starts).
+# Knobs: FAKE_SSH_LOST=1 (the connection breaks as the user's command starts), FAKE_SSH_DOWN=1 (every call is refused).
+set -u
+d=${FAKE_SSH_DIR:?FAKE_SSH_DIR is not set}
+mkdir -p "$d/home"
+
+[ "${1:-}" = -T ] && shift
+[ "${1:-}" = -o ] && shift 2
+host=$1
+remote=$2
+echo "$host" >> "$d/calls"
+
+if [ -n "${FAKE_SSH_DOWN:-}" ]; then
+  echo "ssh: connect to host $host port 22: Connection refused" >&2
+  exit 255
+fi
+# The user's command is the one that runs the checkout's `exec "$@"`.
+case $remote in
+  *'exec "$@"'*)
+    touch "$d/running"
+    if [ -n "${FAKE_SSH_LOST:-}" ]; then
+      echo 'Connection to host closed by remote host.' >&2
+      exit 255
+    fi
+    ;;
+esac
+export HOME="$d/home" TMPDIR="$d/home"
+exec sh -c "$remote"

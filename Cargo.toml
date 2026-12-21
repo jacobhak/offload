@@ -1,0 +1,20 @@
+[package]
+name = "offload"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/jacobhak/offload"
+description = "Runs a coding agent's build and test commands in short-lived jobs on Kubernetes, Modal or a Mac over ssh"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "process", "signal", "io-util", "io-std", "time", "sync"] }
+toml = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[lints.clippy]
+dbg_macro = "deny"

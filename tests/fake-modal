@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# A stand-in for offload's Modal helper in tests ($OFFLOAD_MODAL). The "sandbox" is a directory,
+# $FAKE_MODAL_DIR/work, and `exec` runs its command on this machine with OFFLOAD_WORKDIR pointing there.
+#
+# State, all under $FAKE_MODAL_DIR: calls (one line per call), creates (the arguments of each create),
+# terminated (names), running (touched when the command starts), images/ (snapshots), bases/ (REPO:SHA files
+# holding an image id).
+set -u
+d=${FAKE_MODAL_DIR:?FAKE_MODAL_DIR is not set}
+mkdir -p "$d/tmp"
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --app | --env) shift 2 ;;
+    *) break ;;
+  esac
+done
+verb=$1
+shift
+echo "$verb $*" >> "$d/calls"
+
+case $verb in
+  create)
+    echo "$*" >> "$d/creates"
+    echo "fake-modal: creating" >&2
+    base=
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --base) base=$2 ;;
+      esac
+      shift
+    done
+    rm -rf "$d/work"
+    if [ -n "$base" ] && [ -d "$d/images/$base" ]; then
+      cp -a "$d/images/$base" "$d/work"
+    fi
+    echo sb-fake
+    ;;
+  exec)
+    [ "${1:-}" != -i ] || shift
+    shift # the sandbox id
+    [ "${1:-}" != -- ] || shift
+    export OFFLOAD_WORKDIR="$d/work" TMPDIR="$d/tmp"
+    # `sh -c SCRIPT sh COMMAND...` is the command; the other scripts have no extra arguments.
+    [ $# -le 4 ] || touch "$d/running"
+    "$@"
+    rc=$?
+    [ "$rc" -eq 0 ] || echo "command terminated with exit code $rc" >&2
+    exit "$rc"
+    ;;
+  terminate)
+    echo "$1" >> "$d/terminated"
+    ;;
+  snapshot)
+    mkdir -p "$d/images"
+    id=im-$(ls "$d/images" | wc -l)
+    cp -a "$d/work" "$d/images/$id"
+    echo "$id"
+    ;;
+  base-get)
+    repo=$1
+    shift
+    for sha in "$@"; do
+      if [ -e "$d/bases/$repo:$sha" ]; then
+        echo "$sha $(cat "$d/bases/$repo:$sha")"
+        break
+      fi
+    done
+    ;;
+  base-put)
+    mkdir -p "$d/bases"
+    echo "$3" > "$d/bases/$1:$2"
+    ;;
+  *)
+    echo "fake-modal: unsupported: $verb $*" >&2
+    exit 2
+    ;;
+esac

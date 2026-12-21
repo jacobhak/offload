@@ -1,0 +1,148 @@
+use crate::backend::Job;
+use crate::job;
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+const POLL: Duration = Duration::from_secs(1);
+
+/// Every call to the cluster goes through kubectl (`$KUBECTL`, default `kubectl`).
+#[derive(Debug, Clone)]
+pub struct Kube {
+    bin: String,
+    base: Vec<String>,
+}
+
+impl Kube {
+    pub fn new(kubeconfig: &Path, context: Option<&str>, namespace: &str) -> Kube {
+        let bin = std::env::var("KUBECTL").ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "kubectl".into());
+        let mut base = vec!["--kubeconfig".to_string(), kubeconfig.to_string_lossy().into_owned()];
+        if let Some(context) = context {
+            base.extend(["--context".to_string(), context.to_string()]);
+        }
+        base.extend(["-n".to_string(), namespace.to_string()]);
+        Kube { bin, base }
+    }
+
+    /// Creates the Job and waits for its pod to run; returns the pod's name.
+    pub async fn start(&self, job: &Job<'_>) -> Result<String> {
+        self.create(&job::spec(job)).await?;
+        wait_running(self, job.name).await
+    }
+
+    pub async fn preempted(&self, job: &str) -> bool {
+        self.pods(job).await.is_ok_and(|p| preempted_by(&p))
+    }
+
+    pub async fn stop(&self, job: &str) {
+        self.delete_job(job).await;
+    }
+
+    /// A kubectl command that dies with the future that waits for it.
+    pub fn command<S: AsRef<str>>(&self, args: &[S]) -> Command {
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(&self.base).args(args.iter().map(AsRef::as_ref)).kill_on_drop(true);
+        cmd
+    }
+
+    pub async fn create(&self, spec: &Value) -> Result<()> {
+        let mut child = self
+            .command(&["create", "-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("cannot run {}", self.bin))?;
+        let mut stdin = child.stdin.take().context("no stdin")?;
+        stdin.write_all(spec.to_string().as_bytes()).await?;
+        drop(stdin);
+        let out = child.wait_with_output().await?;
+        if !out.status.success() {
+            bail!("cannot create the job: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
+    }
+
+    /// The pods of a job, as kubectl's JSON list.
+    pub async fn pods(&self, job: &str) -> Result<Value> {
+        let selector = format!("job-name={job}");
+        let out = self.command(&["get", "pods", "-l", &selector, "-o", "json"]).stderr(Stdio::piped()).output().await?;
+        if !out.status.success() {
+            bail!("cannot list pods: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        serde_json::from_slice(&out.stdout).context("kubectl returned invalid JSON")
+    }
+
+    /// Best effort: a Job that is already gone is what the caller wants.
+    pub async fn delete_job(&self, job: &str) {
+        let _ = self
+            .command(&["delete", "job", job, "--wait=false", "--ignore-not-found"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+
+    /// `kubectl exec POD -- ARGS`, with stdin on or off; the caller sets the other streams.
+    pub fn exec(&self, pod: &str, stdin: bool, args: &[String]) -> Command {
+        let mut cmd = self.command(&["exec"]);
+        if stdin {
+            cmd.arg("-i");
+        }
+        cmd.arg(pod).arg("--").args(args);
+        cmd
+    }
+}
+
+fn pod_of(pods: &Value) -> Option<&Value> {
+    pods["items"].as_array()?.first()
+}
+
+/// The pod is gone, or the scheduler evicted it for a higher-priority pod.
+fn preempted_by(pods: &Value) -> bool {
+    let Some(pod) = pod_of(pods) else { return true };
+    pod["status"]["conditions"]
+        .as_array()
+        .is_some_and(|cs| cs.iter().any(|c| c["type"] == "DisruptionTarget" && c["reason"] == "PreemptionByScheduler"))
+}
+
+async fn wait_running(kube: &Kube, job: &str) -> Result<String> {
+    let started = Instant::now();
+    let mut said = false;
+    loop {
+        let pods = kube.pods(job).await?;
+        if let Some(pod) = pod_of(&pods) {
+            let name = pod["metadata"]["name"].as_str().unwrap_or_default().to_string();
+            match pod["status"]["phase"].as_str().unwrap_or_default() {
+                "Running" => return Ok(name),
+                "Succeeded" | "Failed" => bail!("the job's pod ended before the command ran"),
+                _ => {}
+            }
+            let waiting = &pod["status"]["containerStatuses"][0]["state"]["waiting"];
+            if let Some(reason) = waiting["reason"].as_str()
+                && matches!(reason, "ImagePullBackOff" | "InvalidImageName" | "CreateContainerConfigError")
+            {
+                bail!("cannot start the job: {reason}: {}", waiting["message"].as_str().unwrap_or_default());
+            }
+            let unschedulable = pod["status"]["conditions"].as_array().and_then(|cs| {
+                cs.iter()
+                    .find(|c| c["type"] == "PodScheduled" && c["status"] == "False" && c["reason"] == "Unschedulable")
+            });
+            if let Some(c) = unschedulable
+                && !said
+            {
+                eprintln!("offload: waiting for capacity ({})", c["message"].as_str().unwrap_or_default());
+                said = true;
+            }
+        } else if !said && started.elapsed() > Duration::from_secs(20) {
+            eprintln!("offload: waiting for capacity (the job has no pod yet)");
+            said = true;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
