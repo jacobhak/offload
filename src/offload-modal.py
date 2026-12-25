@@ -81,6 +81,12 @@ async def terminate(a):
     return 0
 
 
+async def terminate_id(a):
+    sb = await modal.Sandbox.from_id.aio(a.id)
+    await sb.terminate.aio(wait=True)
+    return 0
+
+
 async def snapshot(a):
     sb = await modal.Sandbox.from_id.aio(a.id)
     image = await sb.snapshot_filesystem.aio(timeout=600, ttl=30 * 86400)
@@ -126,6 +132,7 @@ def main():
     e.add_argument("id")
     e.add_argument("args", nargs=argparse.REMAINDER)
     sub.add_parser("terminate").add_argument("name")
+    sub.add_parser("terminate-id").add_argument("id")
     sub.add_parser("snapshot").add_argument("id")
     g = sub.add_parser("base-get")
     g.add_argument("repo")
@@ -137,7 +144,8 @@ def main():
     a = p.parse_args()
     if a.verb == "exec" and a.args[:1] == ["--"]:
         a.args = a.args[1:]
-    verbs = {"create": create, "exec": exec_, "terminate": terminate, "snapshot": snapshot, "base-get": base_get, "base-put": base_put}
+    verbs = {"create": create, "exec": exec_, "terminate": terminate, "terminate-id": terminate_id,
+             "snapshot": snapshot, "base-get": base_get, "base-put": base_put}
     try:
         sys.exit(asyncio.run(verbs[a.verb](a)))
     except KeyboardInterrupt:

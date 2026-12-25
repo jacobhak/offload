@@ -1,5 +1,5 @@
-use crate::backend::Job;
-use crate::config::cache_dir;
+use crate::backend::{Job, check_platform};
+use crate::config::{Os, cache_dir};
 use crate::git;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -17,10 +17,11 @@ pub struct Modal {
     bin: String,
     pre: Vec<String>,
     base: Vec<String>,
+    base_scope: Option<String>,
 }
 
 impl Modal {
-    pub fn new(app: &str, environment: Option<&str>) -> Result<Modal> {
+    pub fn new(app: &str, environment: Option<&str>, destination: Option<&str>) -> Result<Modal> {
         let (bin, pre) = match std::env::var("OFFLOAD_MODAL").ok().filter(|b| !b.is_empty()) {
             Some(bin) => (bin, Vec::new()),
             None => {
@@ -33,7 +34,8 @@ impl Modal {
         if let Some(e) = environment {
             base.extend(["--env".to_string(), e.to_string()]);
         }
-        Ok(Modal { bin, pre, base })
+        let base_scope = destination.map(|name| format!("{app}:{name}"));
+        Ok(Modal { bin, pre, base, base_scope })
     }
 
     /// A helper command that dies with the future that waits for it.
@@ -58,8 +60,8 @@ impl Modal {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    /// Creates the sandbox and waits until it runs commands; returns its id.
-    pub async fn start(&self, job: &Job<'_>) -> Result<String> {
+    /// Creates the sandbox; returns its id.
+    pub async fn create(&self, job: &Job<'_>) -> Result<String> {
         let r = job.resources;
         let mut args: Vec<String> =
             ["create", "--name", job.name, "--image", job.image, "--workdir", job.workdir].map(String::from).into();
@@ -88,7 +90,18 @@ impl Modal {
         if !out.status.success() {
             bail!("cannot start the job");
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !id.starts_with("sb-") || !id[3..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || id.len() <= 3 {
+            bail!("create did not return a sandbox id");
+        }
+        Ok(id)
+    }
+
+    pub async fn check_platform(&self, id: &str) -> Result<()> {
+        if self.base_scope.is_some() {
+            check_platform(self.exec(id, false, &["uname".into(), "-sm".into()]), Os::Linux, "amd64").await?;
+        }
+        Ok(())
     }
 
     pub fn exec(&self, id: &str, stdin: bool, args: &[String]) -> Command {
@@ -111,9 +124,14 @@ impl Modal {
             .await;
     }
 
-    /// The newest recorded base among HEAD's first-parent commits. A failed lookup never fails the job.
-    pub async fn find_base(&self, root: &Path, repo: &str, image: &str) -> Option<(String, String)> {
-        let shas = match git::first_parents(root, BASE_DEPTH).await {
+    pub async fn stop_confirmed(&self, id: &str) -> Result<()> {
+        self.output(&["terminate-id", id], "cannot confirm sandbox termination").await?;
+        Ok(())
+    }
+
+    /// The newest recorded base among `rev`'s first-parent commits. A failed lookup never fails the job.
+    pub async fn find_base(&self, root: &Path, rev: &str, repo: &str, image: &str) -> Option<(String, String)> {
+        let shas = match git::first_parents(root, rev, BASE_DEPTH).await {
             Ok(shas) if !shas.is_empty() => shas,
             Ok(_) => return None,
             Err(e) => {
@@ -121,7 +139,8 @@ impl Modal {
                 return None;
             }
         };
-        let mut args = vec!["base-get", repo];
+        let repo = self.base_key(repo);
+        let mut args = vec!["base-get", &repo];
         args.extend(shas.iter().map(String::as_str));
         let found = match self.output(&args, "cannot look up a base").await {
             Ok(out) => out,
@@ -148,8 +167,12 @@ impl Modal {
     }
 
     pub async fn put_base(&self, repo: &str, sha: &str, image: &str) -> Result<()> {
-        self.output(&["base-put", repo, sha, image], "cannot record the base").await?;
+        self.output(&["base-put", &self.base_key(repo), sha, image], "cannot record the base").await?;
         Ok(())
+    }
+
+    fn base_key(&self, repo: &str) -> String {
+        self.base_scope.as_ref().map_or_else(|| repo.into(), |scope| format!("{scope}:{repo}"))
     }
 }
 

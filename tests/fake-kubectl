@@ -10,12 +10,14 @@ set -u
 d=${FAKE_KUBECTL_DIR:?FAKE_KUBECTL_DIR is not set}
 mkdir -p "$d/tmp"
 
+options=()
 while [ $# -gt 0 ]; do
   case $1 in
-    --kubeconfig | --context | -n) shift 2 ;;
+    --kubeconfig | --context | -n) options+=("$1" "$2"); shift 2 ;;
     *) break ;;
   esac
 done
+printf '%s\n' "${options[*]}" >> "$d/options"
 verb=$1
 shift
 echo "$verb $*" >> "$d/calls"
@@ -24,18 +26,27 @@ case $verb in
   create)
     cat > "$d/job.json"
     jq -r .metadata.name "$d/job.json" > "$d/job"
-    rm -f "$d/preempted"
+    rm -f "$d/preempted" "$d/deleted_confirmed"
     rm -rf "$d/work"
+    if [ -n "${FAKE_CREATE_LOST:-}" ]; then
+      echo 'lost create response' >&2
+      exit 1
+    fi
     ;;
   get)
     name=$(cat "$d/job")
-    if [ -e "$d/preempted" ]; then
+    if [ -e "$d/preempted" ] || [ -e "$d/deleted_confirmed" ]; then
       echo '{"items":[]}'
       exit 0
     fi
     n=$(cat "$d/polls" 2> /dev/null || echo 0)
     echo $((n + 1)) > "$d/polls"
-    if [ "$n" -lt "${FAKE_PENDING_POLLS:-0}" ]; then
+    if [ "$n" -eq 0 ] && [ -n "${FAKE_FIRST_POLL_GATE:-}" ]; then
+      read -r _ < "$FAKE_FIRST_POLL_GATE" || :
+    fi
+    if [ "$n" -lt "${FAKE_PENDING_POLLS:-0}" ] ||
+       { [ -n "${FAKE_PENDING_GATE:-}" ] && [ ! -e "$FAKE_PENDING_GATE" ]; } ||
+       { [ -e "$d/preempt_done" ] && [ -n "${FAKE_RETRY_PENDING_GATE:-}" ] && [ ! -e "$FAKE_RETRY_PENDING_GATE" ]; }; then
       jq -n --arg n "$name-pod" '{items: [{metadata: {name: $n}, status: {phase: "Pending", conditions: [
         {type: "PodScheduled", status: "False", reason: "Unschedulable",
          message: "0/3 nodes are available: insufficient memory."}]}}]}'
@@ -45,6 +56,14 @@ case $verb in
     ;;
   delete)
     echo "$*" >> "$d/deleted"
+    case " $* " in
+      *' --wait=true '*)
+        if [ -n "${FAKE_DELETE_GATE:-}" ]; then
+          read -r _ < "$FAKE_DELETE_GATE" || :
+        fi
+        [ -n "${FAKE_PODS_REMAIN:-}" ] || touch "$d/deleted_confirmed"
+        ;;
+    esac
     ;;
   exec)
     [ "${1:-}" != -i ] || shift
@@ -60,6 +79,9 @@ case $verb in
       touch "$d/running"
       if [ -n "${FAKE_PREEMPT_ONCE:-}" ] && [ ! -e "$d/preempt_done" ]; then
         touch "$d/preempted" "$d/preempt_done"
+        if [ -n "${FAKE_PREEMPT_GATE:-}" ]; then
+          read -r _ < "$FAKE_PREEMPT_GATE" || :
+        fi
         echo 'Error from server (NotFound): pods "gone" not found' >&2
         exit 1
       fi

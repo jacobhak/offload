@@ -2,8 +2,12 @@
 //! against temporary repositories.
 
 use offload::git;
+use serde_json::{Value, json};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 struct Env {
@@ -16,6 +20,7 @@ impl Env {
         std::fs::create_dir_all(dir.join("repo")).unwrap();
         std::fs::create_dir_all(dir.join("cfg/offload")).unwrap();
         std::fs::create_dir_all(dir.join("state")).unwrap();
+        std::fs::create_dir_all(dir.join("tmp")).unwrap();
         let env = Env { dir };
         env.write_config("registry = \"reg.example\"\n");
         let repo = env.repo();
@@ -44,6 +49,29 @@ impl Env {
         std::fs::write(self.dir.join("cfg/offload/config.toml"), text).unwrap();
     }
 
+    fn allow(&self, name: &str) -> String {
+        format!("[destinations.{name}]\nallow_repos = [{:?}]\n", self.repo().join(".git"))
+    }
+
+    fn limited_config(&self, backend: &str) -> String {
+        let backend_settings = match backend {
+            "kubernetes" => "registry = 'fleet.example'\n",
+            "ssh" => "host = 'worker'\nos = 'linux'\narch = 'amd64'\n",
+            "modal" => "",
+            _ => panic!("unknown test backend {backend}"),
+        };
+        let storage = if backend == "kubernetes" { "max_ephemeral_storage_mib = 10240\n" } else { "" };
+        format!(
+            "{}[destinations.build.{backend}]\n{backend_settings}\n[destinations.build.limits]\n\
+             max_concurrent = 1\nmax_cpu = 4\nmax_memory_mib = 6144\nmax_cargo_jobs = 4\nmax_timeout_secs = 3600\n{storage}",
+            self.allow("build")
+        )
+    }
+
+    fn limited(&self, sub: &str, envs: &[(&str, &str)], args: &[&str]) -> Command {
+        self.command_with(sub, &["--destination", "build"], envs, args)
+    }
+
     fn write(&self, path: &str, text: &str) {
         std::fs::write(self.repo().join(path), text).unwrap();
     }
@@ -53,7 +81,8 @@ impl Env {
     }
 
     fn git(&self, dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+        let out =
+            Command::new("git").env("GIT_CONFIG_GLOBAL", "/dev/null").current_dir(dir).args(args).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
@@ -118,10 +147,19 @@ impl Env {
         self.command_with(sub, &[], envs, args)
     }
 
-    fn command_with(&self, sub: &str, flags: &[&str], envs: &[(&str, &str)], args: &[&str]) -> Command {
+    fn cli(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_offload"));
-        cmd.current_dir(self.repo())
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("XDG_CONFIG_HOME", self.dir.join("cfg"))
+            .env("XDG_CACHE_HOME", self.dir.join("cache"))
+            .env("XDG_STATE_HOME", self.dir.join("xdg-state"))
+            .env("TMPDIR", self.dir.join("tmp"));
+        cmd
+    }
+
+    fn command_with(&self, sub: &str, flags: &[&str], envs: &[(&str, &str)], args: &[&str]) -> Command {
+        let mut cmd = self.cli();
+        cmd.current_dir(self.repo())
             .env("KUBECTL", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-kubectl"))
             .env("FAKE_KUBECTL_DIR", self.state())
             .env("OFFLOAD_MODAL", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-modal"))
@@ -150,6 +188,83 @@ impl Env {
         self.command("warm", envs, args).output().unwrap()
     }
 
+    fn report(&self, sub: &str) -> Value {
+        self.report_with_config(sub, "no-config")
+    }
+
+    fn report_with_config(&self, sub: &str, config: &str) -> Value {
+        let out =
+            self.cli().current_dir(&self.dir).env("XDG_CONFIG_HOME", self.dir.join(config)).arg(sub).output().unwrap();
+        assert!(out.status.success(), "{sub}: {}", stderr(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn explain(&self, id: &Value) -> Value {
+        let out = self
+            .cli()
+            .current_dir(&self.dir)
+            .env("XDG_CONFIG_HOME", self.dir.join("no-config"))
+            .args(["explain", id.as_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn policy_program(&self, script: &str) -> PathBuf {
+        let path = self.dir.join("policy with spaces");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn policy_fallback(&self) -> String {
+        format!("{}[destinations.backup.ssh]\nhost = 'backup'\nos = 'linux'\narch = 'amd64'\n", self.allow("backup"))
+    }
+
+    fn automatic_order(&self, backend: &str, wait: u32) -> String {
+        format!(
+            "{}{}[policy]\nautomatic = true\norder = [{{ destination = 'build', max_wait_secs = {wait} }}, \
+             {{ destination = 'backup' }}]\n",
+            self.limited_config(backend),
+            self.policy_fallback(),
+        )
+    }
+
+    fn database(&self) -> PathBuf {
+        self.dir.join("xdg-state/offload/runs.sqlite3")
+    }
+
+    fn blocked_run(&self) -> (Child, File) {
+        self.blocked_run_with(&[], &[])
+    }
+
+    fn fifo(&self, name: &str) -> PathBuf {
+        let path = self.dir.join(name);
+        assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+        path
+    }
+
+    fn blocked_run_with(&self, flags: &[&str], envs: &[(&str, &str)]) -> (Child, File) {
+        let path = self.fifo("gate");
+        let mut child = self
+            .command_with(
+                "run",
+                flags,
+                envs,
+                &["sh", "-c", "echo ready; read -r line < \"$1\" || :", "sh", path.to_str().unwrap()],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        assert_eq!(ready, "ready\n");
+        let gate = OpenOptions::new().write(true).open(path).unwrap();
+        (child, gate)
+    }
+
     fn calls(&self, verb: &str) -> usize {
         let calls = std::fs::read_to_string(self.state().join("calls")).unwrap_or_default();
         calls.lines().filter(|l| l.split(' ').next() == Some(verb)).count()
@@ -168,6 +283,197 @@ fn stdout(o: &Output) -> String {
 
 fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn phases(run: &Value) -> Vec<&str> {
+    run["phases"].as_array().unwrap().iter().map(|p| p["phase"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn reports_work_with_empty_state_outside_a_repository_and_without_configuration() {
+    let env = Env::new();
+    for sub in ["ps", "history", "fleet", "usage"] {
+        assert_eq!(env.report(sub), json!([]));
+    }
+    let fallback = env.dir.join("home");
+    let out = env
+        .cli()
+        .current_dir(&env.dir)
+        .env_remove("XDG_STATE_HOME")
+        .env("HOME", &fallback)
+        .arg("history")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(fallback.join(".local/state/offload/runs.sqlite3").is_file());
+}
+
+#[test]
+fn the_ledger_keeps_only_private_metadata_and_timings() {
+    let env = Env::new();
+    env.git(
+        &env.repo(),
+        &["remote", "set-url", "origin", "https://url-marker@example.com/acme/widget.git?query-marker"],
+    );
+    let out = env.run(
+        &[("LEDGER_TEST_VALUE", "environment-marker")],
+        &[
+            "/bin/sh",
+            "-c",
+            "echo stdout-marker; echo stderr-marker >&2; echo \"$LEDGER_TEST_VALUE\"",
+            "argument-marker",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "stdout-marker\nenvironment-marker\n");
+    assert!(stderr(&out).contains("stderr-marker"));
+
+    let history = env.report("history");
+    let run = &history[0];
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(run["executable"], "sh");
+    assert_eq!(run["kind"], "run");
+    assert_eq!(run["repo"], "widget");
+    assert_eq!(run["worktree"], env.repo().canonicalize().unwrap().to_str().unwrap());
+    assert_eq!(run["destination"], "kubernetes");
+    assert_eq!(run["outcome"], "succeeded");
+    assert_eq!(run["exit_code"], 0);
+    assert_eq!(phases(run), ["prepare", "snapshot", "base_lookup", "start", "upload", "command", "results", "cleanup"]);
+    assert!(run["finished_at_ms"].as_i64().unwrap() >= run["started_at_ms"].as_i64().unwrap());
+    let phase_ms: i64 = run["phases"].as_array().unwrap().iter().map(|p| p["duration_ms"].as_i64().unwrap()).sum();
+    assert!(phase_ms <= run["duration_ms"].as_i64().unwrap());
+
+    let db = env.database();
+    assert_eq!(db.parent().unwrap().metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(db.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let bytes = std::fs::read(&db).unwrap();
+    for not_recorded in [
+        "/bin/sh",
+        "argument-marker",
+        "environment-marker",
+        "stdout-marker",
+        "stderr-marker",
+        "url-marker",
+        "query-marker",
+    ] {
+        assert!(
+            !bytes.windows(not_recorded.len()).any(|window| window == not_recorded.as_bytes()),
+            "logged {not_recorded}"
+        );
+    }
+    assert_eq!(
+        env.report("usage"),
+        json!([{
+            "destination": "kubernetes", "kind": "run", "completed": 1, "timed": 1, "duration_ms": run["duration_ms"]
+        }])
+    );
+}
+
+#[test]
+fn an_insecure_state_directory_is_not_used_and_does_not_block_jobs() {
+    let env = Env::new();
+    let db = env.database();
+    let dir = db.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = env.run(&[], &["true"]);
+    assert!(run.status.success(), "{}", stderr(&run));
+    assert!(stderr(&run).contains("cannot record run state"));
+    let history = env.cli().current_dir(&env.dir).arg("history").output().unwrap();
+    assert_eq!(history.status.code(), Some(1));
+    assert!(stderr(&history).contains("state directory must be private"));
+    assert!(!db.exists());
+}
+
+#[test]
+fn retention_removes_old_completed_runs_but_not_old_live_runs() {
+    let env = Env::new();
+    assert!(env.run(&[], &["true"]).status.success());
+    assert_eq!(env.run(&[], &["false"]).status.code(), Some(1));
+    let (child, gate) = env.blocked_run();
+    let db = rusqlite::Connection::open(env.database()).unwrap();
+    db.execute(
+        "UPDATE runs SET finished_at_ms = finished_at_ms - ?1 WHERE executable = 'true'",
+        [31_i64 * 24 * 60 * 60 * 1000],
+    )
+    .unwrap();
+    db.execute("UPDATE runs SET started_at_ms = 0 WHERE finished_at_ms IS NULL", []).unwrap();
+
+    let history = env.report("history");
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history[0]["executable"], "false");
+    assert_eq!(env.report("ps")[0]["executable"], "sh");
+    assert_eq!(
+        env.report("fleet"),
+        json!([{"destination": "kubernetes", "active": 1, "completed": 1,
+        "queued": 0, "occupied": 0, "unconfirmed": []}])
+    );
+    let rows: i64 = db.query_row("SELECT COUNT(*) FROM runs WHERE executable = 'true'", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 0, "old rows must be deleted, not just hidden");
+
+    drop(gate);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.report("ps"), json!([]));
+    assert_eq!(env.report("usage")[0]["completed"], 2);
+}
+
+#[test]
+fn user_retention_applies_to_existing_history_and_rejects_invalid_values_without_pruning() {
+    let env = Env::new();
+    assert!(env.run(&[], &["true"]).status.success());
+    let db = rusqlite::Connection::open(env.database()).unwrap();
+    db.execute("UPDATE runs SET finished_at_ms = 0", []).unwrap();
+    for invalid in ["-1", "'always'", "1.5"] {
+        env.write_config(&format!("retention_days = {invalid}\n"));
+        let out = env.cli().arg("history").output().unwrap();
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("retention_days"));
+    }
+    env.write_config("retention_days = 'forever'\nregistry = 'reg.example'\n");
+    assert!(env.run(&[], &["true"]).status.success());
+    assert_eq!(env.report_with_config("history", "cfg").as_array().unwrap().len(), 2);
+    db.execute("UPDATE runs SET finished_at_ms = finished_at_ms - ?1", [8_i64 * 86_400_000]).unwrap();
+    env.write_config("retention_days = 7\nregistry = 'reg.example'\n");
+    assert_eq!(env.report_with_config("history", "cfg"), json!([]));
+}
+
+#[test]
+fn zero_retention_tracks_live_runs_but_discards_them_at_completion() {
+    let env = Env::new();
+    assert!(env.run(&[], &["true"]).status.success());
+    env.write_config("retention_days = 0\nregistry = 'reg.example'\n");
+    let (child, gate) = env.blocked_run();
+    assert_eq!(env.report_with_config("ps", "cfg")[0]["executable"], "sh");
+    assert_eq!(env.report_with_config("history", "cfg"), json!([]));
+    drop(gate);
+    assert!(child.wait_with_output().unwrap().status.success());
+    env.write_config("retention_days = 'forever'\nregistry = 'reg.example'\n");
+    assert_eq!(env.report_with_config("history", "cfg"), json!([]));
+    assert_eq!(env.report_with_config("usage", "cfg"), json!([]));
+}
+
+#[test]
+fn a_killed_client_is_no_longer_active_and_does_not_invent_a_duration_or_exit_code() {
+    let env = Env::new();
+    let (mut child, gate) = env.blocked_run();
+    let before = env.report("ps");
+    assert_eq!(before.as_array().unwrap().len(), 1);
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    drop(gate);
+    assert!(!status.success());
+
+    assert_eq!(env.report("ps"), json!([]));
+    let history = env.report("history");
+    assert_eq!(history[0]["id"], before[0]["id"]);
+    assert_eq!(history[0]["outcome"], "interrupted");
+    assert!(history[0]["exit_code"].is_null());
+    assert!(history[0]["duration_ms"].is_null());
+    assert_eq!(
+        env.report("usage"),
+        json!([{"destination": "kubernetes", "kind": "run", "completed": 1, "timed": 0, "duration_ms": 0}])
+    );
 }
 
 #[test]
@@ -193,6 +499,9 @@ fn a_failing_command_gives_its_exit_status() {
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(stdout(&out), "before\n");
     assert_eq!(env.refs(), Vec::<String>::new());
+    let history = env.report("history");
+    assert_eq!(history[0]["outcome"], "command_failed");
+    assert_eq!(history[0]["exit_code"], 3);
 }
 
 #[test]
@@ -266,6 +575,7 @@ fn a_missing_fetch_path_fails_the_run() {
     let out = env.run_with(&["--fetch", "nope"], &["true"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("offload: could not fetch nope:"), "{}", stderr(&out));
+    assert_eq!(env.report("history")[0]["outcome"], "error");
 }
 
 #[test]
@@ -330,6 +640,9 @@ fn an_arch_the_repository_does_not_build_for_is_refused_before_a_job_starts() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stderr(&out).trim(), "offload: offload.toml does not build for arm64 (it lists amd64)");
     assert_eq!(env.calls("create"), 0);
+    let history = env.report("history");
+    assert_eq!(history[0]["outcome"], "error");
+    assert_eq!(phases(&history[0]), ["prepare"]);
 }
 
 #[test]
@@ -377,6 +690,7 @@ fn killed_for_memory_is_reported() {
     let out = env.run(&[("FAKE_OOM", "1")], &["sh", "-c", "exit 137"]);
     assert_eq!(out.status.code(), Some(137));
     assert!(stderr(&out).contains("offload: killed: out of memory (limit 6Gi)"), "{}", stderr(&out));
+    assert_eq!(env.report("history")[0]["outcome"], "out_of_memory");
 }
 
 #[test]
@@ -387,6 +701,7 @@ fn a_dropped_stream_is_reported_without_a_retry() {
     assert!(stderr(&out).contains("offload: connection to the job lost; run the command again"), "{}", stderr(&out));
     assert_eq!(env.calls("create"), 1);
     assert_eq!(env.refs(), Vec::<String>::new());
+    assert_eq!(env.report("history")[0]["outcome"], "connection_lost");
 }
 
 #[test]
@@ -399,23 +714,38 @@ fn a_preempted_job_runs_again_once() {
     assert_eq!(env.calls("create"), 2);
     assert_eq!(env.calls("delete"), 2);
     assert_eq!(env.refs(), Vec::<String>::new());
+    let history = env.report("history");
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history[0]["outcome"], "succeeded");
+    let phases = phases(&history[0]);
+    assert_eq!(phases.iter().filter(|&&phase| phase == "command").count(), 2);
+    assert!(phases.contains(&"retry_cleanup"));
 }
 
 #[test]
 fn cancelling_deletes_the_job_and_the_snapshot() {
     let env = Env::new();
-    let child = env.command("run", &[], &["sleep", "5"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
-    let started = Instant::now();
-    while !env.state().join("running").exists() {
-        assert!(started.elapsed() < Duration::from_secs(20), "the command never started");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let (mut child, gate) = env.blocked_run();
+    let active = env.report("ps");
+    assert_eq!(active.as_array().unwrap().len(), 1);
+    assert_eq!(phases(&active[0]).last(), Some(&"command"));
+    assert_eq!(env.report("history"), json!([]));
+    assert_eq!(env.report("usage"), json!([]));
     assert!(Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
+    let status = child.wait().unwrap();
+    drop(gate);
     let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
+    assert_eq!(status.code(), Some(130), "{}", stderr(&out));
     let deleted = std::fs::read_to_string(env.state().join("deleted")).unwrap();
     assert!(deleted.starts_with("job offload-widget-"), "{deleted}");
     assert_eq!(env.refs(), Vec::<String>::new());
+
+    assert_eq!(env.report("ps"), json!([]));
+    let history = env.report("history");
+    assert_eq!(history[0]["id"], active[0]["id"]);
+    assert_eq!(history[0]["outcome"], "cancelled");
+    assert_eq!(history[0]["exit_code"], 130);
+    assert_eq!(phases(&history[0]).last(), Some(&"cleanup"));
 }
 
 #[test]
@@ -478,6 +808,18 @@ fn warm_publishes_a_base_that_later_runs_start_from() {
     assert!(creates.lines().last().unwrap().contains("--base im-0"), "{creates}");
     let notice = format!("offload: starting from the base of {}", &warmed[..12]);
     assert!(stderr(&out).contains(&notice), "{}", stderr(&out));
+    let history = env.report("history");
+    let warm = history.as_array().unwrap().iter().find(|row| row["kind"] == "warm").unwrap();
+    assert_eq!(warm["destination"], "modal");
+    assert_eq!(warm["outcome"], "succeeded");
+    assert_eq!(
+        phases(warm),
+        ["prepare", "snapshot", "base_lookup", "start", "upload", "command", "publish", "cleanup"]
+    );
+    let usage = env.report("usage");
+    assert_eq!(usage[0]["kind"], "run");
+    assert_eq!(usage[1]["kind"], "warm");
+    assert_eq!(usage[1]["duration_ms"], warm["duration_ms"]);
 }
 
 #[test]
@@ -491,6 +833,1248 @@ fn warm_refuses_a_worktree_with_changes() {
 }
 
 #[test]
+fn named_kubernetes_uses_trusted_placement_and_fleet_includes_idle_destinations() {
+    let env = Env::new();
+    let fleet = format!(
+        "{}[destinations.build.kubernetes]\nregistry = 'fleet.example'\nkubeconfig = '/etc/example/kubeconfig'\n\
+         context = 'build-context'\nnamespace = 'builders'\n\
+         [destinations.build.kubernetes.placement]\nnode_selector = {{pool = 'trusted', 'kubernetes.io/arch' = 'arm64'}}\n\
+         [destinations.idle.modal]\n",
+        env.allow("build")
+    );
+    env.write_config(&fleet);
+    assert_eq!(
+        env.report_with_config("fleet", "cfg"),
+        json!([
+            {"destination": "build", "active": 0, "completed": 0, "queued": 0, "occupied": 0, "unconfirmed": []},
+            {"destination": "idle", "active": 0, "completed": 0, "queued": 0, "occupied": 0, "unconfirmed": []},
+        ])
+    );
+    env.write(
+        "offload.toml",
+        "image = 'base/widget:main'\narch = ['amd64', 'arm64']\n[placement]\nnode_selector = {pool = 'other'}\n",
+    );
+    let incompatible = env.run_with(&["--destination", "build", "--arch", "amd64"], &["true"]);
+    assert!(stderr(&incompatible).contains("requires arm64"), "{}", stderr(&incompatible));
+    assert_eq!(env.calls("create"), 0);
+
+    let out = env.run_with(&["--destination", "build", "--arch", "aarch64"], &["sh", "-c", "echo ran"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "ran\n");
+    assert_eq!(env.calls("create"), 1);
+    let opts = std::fs::read_to_string(env.state().join("options")).unwrap();
+    assert!(opts.lines().all(|l| l == "--kubeconfig /etc/example/kubeconfig --context build-context -n builders"));
+    let spec: Value = serde_json::from_slice(&std::fs::read(env.state().join("job.json")).unwrap()).unwrap();
+    let pod = &spec["spec"]["template"]["spec"];
+    assert_eq!(
+        pod["nodeSelector"],
+        json!({"pool": "trusted", "kubernetes.io/os": "linux", "kubernetes.io/arch": "arm64"})
+    );
+    assert_eq!(pod["containers"][0]["image"], "fleet.example/base/widget:main");
+    assert_eq!(
+        env.report_with_config("fleet", "cfg"),
+        json!([
+            {"destination": "build", "active": 0, "completed": 2, "queued": 0, "occupied": 0, "unconfirmed": []},
+            {"destination": "idle", "active": 0, "completed": 0, "queued": 0, "occupied": 0, "unconfirmed": []},
+        ])
+    );
+    env.write_config("[destinations.idle.modal]\n");
+    assert_eq!(
+        env.report_with_config("fleet", "cfg")[0],
+        json!({"destination": "build", "active": 0, "completed": 2,
+        "queued": 0, "occupied": 0, "unconfirmed": []})
+    );
+    assert_eq!(env.modal_log("calls"), "");
+    assert_eq!(env.ssh_calls(), 0);
+}
+
+#[test]
+fn limits_reject_oversized_requests_before_remote_work() {
+    let env = Env::new();
+    let config = env.limited_config("kubernetes");
+    env.write_config(&config);
+    for (resource, expected) in [
+        ("cpu = 5", "limits.max_cpu"),
+        ("memory = '7Gi'", "limits.max_memory_mib"),
+        ("ephemeral_storage = '11Gi'", "limits.max_ephemeral_storage_mib"),
+        ("cargo_jobs = 5", "limits.max_cargo_jobs"),
+        ("timeout = 3601", "limits.max_timeout_secs"),
+        ("memory = '18446744073709551615Gi'", "resources.memory"),
+    ] {
+        env.write("offload.toml", &format!("image = 'base/widget:main'\n[resources]\n{resource}\n"));
+        let out = env.limited("run", &[], &["true"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr(&out).contains(expected), "{resource}: {}", stderr(&out));
+    }
+    env.write_config(&config.replace("max_concurrent = 1", "max_concurrent = 0"));
+    let out = env.limited("run", &[], &["true"]).output().unwrap();
+    assert!(stderr(&out).contains("limits must be finite and positive"), "{}", stderr(&out));
+    assert!(!env.state().join("calls").exists());
+}
+
+#[test]
+fn modal_checks_burst_cpu_for_run_and_warm_and_fails_closed_without_state() {
+    let env = Env::modal();
+    let config = env.limited_config("modal");
+    env.write_config(&config.replace("max_cpu = 4", "max_cpu = 3"));
+    for sub in ["run", "warm"] {
+        let out = env.limited(sub, &[], &["true"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr(&out).contains("limits.max_cpu: 4 > 3"), "{}", stderr(&out));
+    }
+    env.write_config(&config);
+    std::fs::set_permissions(env.database().parent().unwrap(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for sub in ["run", "warm"] {
+        let out = env.limited(sub, &[], &["true"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr(&out).contains("limits require a working local ledger"), "{}", stderr(&out));
+    }
+    assert_eq!(env.modal_log("calls"), "");
+}
+
+fn await_local_queue(mut cmd: Command) -> Child {
+    let mut child = cmd.stderr(Stdio::piped()).spawn().unwrap();
+    let mut reader = BufReader::new(child.stderr.as_mut().unwrap());
+    let mut line = String::new();
+    let mut diagnostics = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.contains("waiting for a local slot") {
+            return child;
+        }
+        diagnostics.push_str(&line);
+        line.clear();
+    }
+    let status = child.wait().unwrap();
+    panic!("client did not queue ({status}): {diagnostics}");
+}
+
+#[test]
+fn explicit_modal_run_and_warm_share_a_slot_until_termination_is_confirmed() {
+    let env = Env::modal();
+    env.write_config(&env.limited_config("modal"));
+    let termination = env.fifo("termination");
+    let (first, gate) =
+        env.blocked_run_with(&["--destination", "build"], &[("FAKE_TERMINATE_GATE", termination.to_str().unwrap())]);
+    let warm = await_local_queue(env.limited("warm", &[], &["true"]));
+    let mut cancelled = await_local_queue(env.limited("run", &[], &["false"]));
+    let fleet = env.report("fleet");
+    assert_eq!(fleet[0]["occupied"], 1);
+    assert_eq!(fleet[0]["queued"], 2);
+    let ps = env.report("ps");
+    let occupied = ps.as_array().unwrap().iter().find(|row| row["reservation"] == "occupied").unwrap();
+    let warm_row = ps.as_array().unwrap().iter().find(|row| row["kind"] == "warm").unwrap();
+    assert_eq!(warm_row["reservation"], "queued");
+    assert_eq!(phases(warm_row).last(), Some(&"queued"));
+    let out = env.cli().args(["recover", "--confirm-stopped", occupied["id"].as_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success());
+
+    assert!(Command::new("kill").args(["-TERM", &cancelled.id().to_string()]).status().unwrap().success());
+    assert_eq!(cancelled.wait().unwrap().code(), Some(130));
+    assert_eq!(env.report("fleet")[0]["queued"], 1);
+    drop(gate);
+
+    let waiting_until = Instant::now() + Duration::from_secs(5);
+    while !env.modal_dir().join("terminating").exists() {
+        assert!(Instant::now() < waiting_until, "{}", env.modal_log("calls"));
+        std::thread::yield_now();
+    }
+    let finish_termination = OpenOptions::new().write(true).open(termination).unwrap();
+    let fleet = env.report("fleet");
+    assert_eq!(fleet[0]["occupied"], 1);
+    assert_eq!(fleet[0]["queued"], 1);
+    let calls = env.modal_log("calls");
+    assert_eq!(calls.lines().filter(|l| l.starts_with("base-get ")).count(), 1, "{calls}");
+    assert_eq!(env.modal_log("creates").lines().count(), 1);
+
+    drop(finish_termination);
+    for child in [first, warm] {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    assert_eq!(env.modal_log("creates").lines().count(), 2);
+    assert_eq!(env.modal_log("terminated"), "sb-fake\nsb-fake\n");
+    assert_eq!(env.report("fleet")[0]["occupied"], 0);
+}
+
+#[test]
+fn a_queued_warm_refuses_worktree_changes_before_contacting_modal() {
+    let env = Env::modal();
+    env.write_config(&env.limited_config("modal"));
+    let (first, gate) = env.blocked_run_with(&["--destination", "build"], &[]);
+    let warm = await_local_queue(env.limited("warm", &[], &["true"]));
+    env.write("a.txt", "changed after warm queued\n");
+    drop(gate);
+    assert!(first.wait_with_output().unwrap().status.success());
+    let out = warm.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("HEAD or the worktree changed"), "{}", stderr(&out));
+    assert_eq!(env.modal_log("creates").lines().count(), 1);
+    assert_eq!(env.report("fleet")[0]["occupied"], 0);
+    assert!(env.refs().is_empty());
+}
+
+#[test]
+fn modal_termination_failure_is_not_a_release() {
+    let env = Env::modal();
+    env.write_config(&env.limited_config("modal"));
+    let out = env.limited("warm", &[("FAKE_TERMINATE_FAIL", "1")], &["true"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot confirm sandbox termination"), "{}", stderr(&out));
+    let fleet = env.report("fleet");
+    assert_eq!(fleet[0]["occupied"], 1);
+    assert_eq!(fleet[0]["unconfirmed"].as_array().unwrap().len(), 1);
+    assert_eq!(env.modal_log("terminated"), "");
+}
+
+#[test]
+fn an_acknowledged_kube_delete_without_pod_removal_keeps_the_slot() {
+    let env = Env::new();
+    env.write_config(&env.limited_config("kubernetes"));
+    let out = env.limited("run", &[("FAKE_PODS_REMAIN", "1")], &["true"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot confirm removal"), "{}", stderr(&out));
+    let deleted = std::fs::read_to_string(env.state().join("deleted")).unwrap();
+    assert!(deleted.contains("--cascade=foreground --wait=true"), "{deleted}");
+    let fleet = env.report("fleet");
+    assert_eq!(fleet[0]["occupied"], 1);
+    assert_eq!(fleet[0]["unconfirmed"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn uncertain_creation_survives_history_retention_and_requires_explicit_recovery() {
+    let env = Env::new();
+    env.write_config(&env.limited_config("kubernetes"));
+    let lost = env.limited("run", &[("FAKE_CREATE_LOST", "1")], &["true"]).output().unwrap();
+    assert_eq!(lost.status.code(), Some(1));
+    assert!(stderr(&lost).contains("remote creation was not acknowledged"), "{}", stderr(&lost));
+    assert_eq!(env.calls("delete"), 0);
+    let db = rusqlite::Connection::open(env.database()).unwrap();
+    db.execute("UPDATE runs SET finished_at_ms = 0", []).unwrap();
+    assert_eq!(env.report("history"), json!([]));
+    let fleet = env.report("fleet");
+    assert_eq!(fleet[0]["occupied"], 1);
+    let uncertain = &fleet[0]["unconfirmed"][0];
+    let remote_job = std::fs::read_to_string(env.state().join("job")).unwrap();
+    assert_eq!(uncertain["job"], remote_job.trim());
+    let id = uncertain["run_id"].as_str().unwrap();
+    let next = await_local_queue(env.limited("run", &[], &["true"]));
+    assert_eq!(env.calls("create"), 1);
+    assert!(!env.cli().args(["recover", id]).output().unwrap().status.success());
+    std::fs::write(env.state().join("deleted_confirmed"), "").unwrap();
+    let recovered = env.cli().args(["recover", "--confirm-stopped", id]).output().unwrap();
+    assert!(recovered.status.success(), "{}", stderr(&recovered));
+    let out = next.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.calls("create"), 2);
+    assert_eq!(env.report("fleet")[0]["occupied"], 0);
+}
+
+#[test]
+fn a_dead_client_does_not_free_a_slot_with_a_remote_job() {
+    let env = Env::new();
+    env.write_config(&env.limited_config("kubernetes"));
+    let (mut child, gate) = env.blocked_run_with(&["--destination", "build"], &[]);
+    let ps = env.report("ps");
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    drop(gate);
+    assert_eq!(env.report("ps"), json!([]));
+    let fleet = env.report("fleet");
+    assert_eq!(fleet[0]["active"], 0);
+    assert_eq!(fleet[0]["occupied"], 1);
+    assert_eq!(fleet[0]["unconfirmed"][0]["run_id"], ps[0]["id"]);
+}
+
+#[test]
+fn runtime_deadline_includes_pending_kubernetes_and_cleanup_can_release_it() {
+    let env = Env::new();
+    env.write_config(&env.limited_config("kubernetes"));
+    env.write("offload.toml", "image = 'base/widget:main'\n[resources]\ntimeout = 2\n");
+    let out = env.limited("run", &[("FAKE_PENDING_POLLS", "100")], &["true"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(124), "{}", stderr(&out));
+    assert_eq!(env.calls("create"), 1);
+    assert_eq!(env.calls("exec"), 0);
+    assert_eq!(env.calls("delete"), 1);
+    assert_eq!(env.report("history")[0]["outcome"], "timed_out");
+    assert_eq!(env.report("fleet")[0]["occupied"], 0);
+}
+
+#[test]
+fn limited_ssh_confirms_normal_cleanup_but_a_client_deadline_is_not_a_remote_stop() {
+    let env = Env::new();
+    env.write_config(&env.limited_config("ssh"));
+    let platform = [("FAKE_SSH_PLATFORM", "Linux x86_64")];
+    let out = env.limited("run", &platform, &["sh", "-c", "exit 7"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
+    assert!(env.ssh_jobs().is_empty());
+    assert_eq!(env.report("fleet")[0]["occupied"], 0);
+
+    env.write("offload.toml", "[resources]\ntimeout = 2\n");
+    let (child, gate) = env.blocked_run_with(&["--destination", "build"], &platform);
+    let out = child.wait_with_output().unwrap();
+    drop(gate);
+    assert_eq!(out.status.code(), Some(124), "{}", stderr(&out));
+    assert!(stderr(&out).contains("cannot confirm SSH job cleanup"), "{}", stderr(&out));
+    let fleet = env.report("fleet");
+    assert_eq!(fleet[0]["occupied"], 1);
+    assert_eq!(env.ssh_jobs(), [fleet[0]["unconfirmed"][0]["job"].as_str().unwrap()]);
+}
+
+#[test]
+fn a_version_one_ledger_preserves_history_when_limits_are_enabled() {
+    let env = Env::new();
+    assert!(env.run(&[], &["true"]).status.success());
+    let original = env.report("history");
+    let db = rusqlite::Connection::open(env.database()).unwrap();
+    db.execute_batch("DROP TABLE observations; DROP TABLE reservations; PRAGMA user_version = 1;").unwrap();
+    env.write_config(&env.limited_config("kubernetes"));
+    let out = env.limited("run", &[], &["true"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let history = env.report("history");
+    assert_eq!(history[1], original[0]);
+    assert_eq!(env.report("fleet")[0]["occupied"], 0);
+}
+
+struct PendingRun(Option<Child>);
+
+impl PendingRun {
+    fn start(env: &Env, gate: &Path, first_poll_gate: &Path) -> Self {
+        let envs = [
+            ("FAKE_PENDING_GATE", gate.to_str().unwrap()),
+            ("FAKE_FIRST_POLL_GATE", first_poll_gate.to_str().unwrap()),
+        ];
+        Self(Some(env.limited("run", &envs, &["true"]).stderr(Stdio::piped()).spawn().unwrap()))
+    }
+
+    fn finish(mut self) -> Output {
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for PendingRun {
+    fn drop(&mut self) {
+        let Some(child) = self.0.as_mut() else { return };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // SAFETY: this is the PID of our own unreaped child, not a process group.
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn await_polls(env: &Env, count: u32) {
+    let path = env.state().join("polls");
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        if std::fs::read_to_string(&path).is_ok_and(|s| s.trim().parse::<u32>().is_ok_and(|n| n >= count)) {
+            return;
+        }
+        assert!(Instant::now() < until, "expected {count} fake Kubernetes readiness polls");
+        std::thread::yield_now();
+    }
+}
+
+fn release_gate(gate: &Path) {
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        match OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(gate) {
+            Ok(_) => return,
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < until => std::thread::yield_now(),
+            Err(e) => panic!("cannot release the fake backend gate: {e}"),
+        }
+    }
+}
+
+fn await_observation(env: &Env, id: &Value, stage: &str, destination: &str) -> Value {
+    await_policy_observation(env, id, |o| o["stage"] == stage && o["destination"] == destination)
+}
+
+fn await_policy_observation(env: &Env, id: &Value, matches: impl Fn(&Value) -> bool) -> Value {
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        let explanation = env.explain(id);
+        if explanation["observations"].as_array().unwrap().iter().any(&matches) {
+            return explanation;
+        }
+        assert!(explanation["finished_at_ms"].is_null() && Instant::now() < until, "{explanation}");
+    }
+}
+
+#[test]
+fn ordered_policy_respects_platform_authorization_resources_and_explicit_routing() {
+    let env = Env::new();
+    env.write("offload.toml", "image = 'base/widget:main'\n[resources]\ncpu = 2\n");
+    env.write_config(&format!(
+        "{}{}[destinations.private.ssh]\nhost = 'private'\nos = 'linux'\narch = 'amd64'\n\
+         {}[destinations.mac.ssh]\nhost = 'mac'\nos = 'macos'\narch = 'amd64'\n\
+         {}[destinations.arm.ssh]\nhost = 'arm'\nos = 'linux'\narch = 'arm64'\n\
+         {}[destinations.no-image.modal]\n{}\
+         [policy]\norder = [{{ destination = 'private' }}, {{ destination = 'mac' }}, {{ destination = 'arm' }},\
+          {{ destination = 'no-image' }}, {{ destination = 'small' }}, {{ destination = 'backup' }}, {{ destination = 'build' }}]\n",
+        env.limited_config("kubernetes"), env.policy_fallback(), env.allow("mac"), env.allow("arm"), env.allow("no-image"),
+        env.limited_config("ssh").replace("destinations.build", "destinations.small").replace("max_cpu = 4", "max_cpu = 1"),
+    ));
+    let out = env.run(&[], &["true"]);
+    assert!(!out.status.success() && stderr(&out).contains("requires --destination"));
+    let out = env.limited("run", &[], &["true"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let history = env.report("history");
+    let observed = env.explain(&history[0]["id"]);
+    assert_eq!(observed["destination"], "build");
+    assert_eq!(observed["policy_mode"], "observe");
+    let result = &observed["observations"][0];
+    assert_eq!(result["stage"], "run");
+    assert_eq!(result["decision"], "recommended");
+    assert_eq!(result["destination"], "backup");
+    assert_eq!(
+        result["excluded"],
+        json!({
+            "private": "repo_not_allowed", "mac": "os_mismatch", "arm": "platform_mismatch",
+            "no-image": "backend_requirements", "small": "resource_limits",
+        })
+    );
+    assert_eq!(env.calls("create"), 1);
+    assert_eq!(env.ssh_calls(), 0);
+    assert_eq!(env.modal_log("calls"), "");
+
+    let config = env.dir.join("cfg/offload/config.toml");
+    let config = std::fs::read_to_string(config).unwrap().replace("[policy]", "[policy]\nautomatic = true");
+    env.write_config(&config);
+    let out = env
+        .command_with(
+            "run",
+            &["--os", "linux", "--arch", "amd64"],
+            &[("FAKE_SSH_PLATFORM", "Linux x86_64")],
+            &["echo", "routed"],
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "routed\n");
+    let routed = env.explain(&env.report("history")[0]["id"]);
+    assert_eq!(routed["policy_mode"], "automatic");
+    assert_eq!(routed["destination"], "backup");
+    assert_eq!(routed["observations"][0]["action"], "selected");
+    assert_eq!(routed["observations"][0]["excluded"], result["excluded"]);
+    assert_eq!(env.calls("create"), 1);
+    assert_eq!(env.modal_log("calls"), "");
+}
+
+#[test]
+fn explain_shows_a_queued_runs_fallback_without_admitting_it_elsewhere() {
+    let env = Env::modal();
+    env.write_config(&format!(
+        "{}{}[policy]\norder = [{{ destination = 'build' }}, {{ destination = 'backup' }}]\n",
+        env.limited_config("modal"),
+        env.policy_fallback(),
+    ));
+    let (holder, gate) = env.blocked_run_with(&["--destination", "build"], &[]);
+    let queued = await_local_queue(env.limited("run", &[], &["true"]));
+    let ps = env.report("ps");
+    let id = &ps.as_array().unwrap().iter().find(|r| r["reservation"] == "queued").unwrap()["id"];
+    let live = await_observation(&env, id, "local_queue", "backup");
+    assert_eq!(live["destination"], "build");
+    assert!(live["finished_at_ms"].is_null());
+    assert_eq!(live["observations"][1]["excluded"], json!({"build": "local_slots_unavailable"}));
+    assert_eq!(env.modal_log("creates").lines().count(), 1);
+    assert_eq!(env.ssh_calls(), 0);
+    drop(gate);
+    assert!(holder.wait_with_output().unwrap().status.success());
+    let out = queued.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let completed = env.explain(id);
+    assert!(!completed["finished_at_ms"].is_null());
+    assert_eq!(completed["observations"], live["observations"]);
+    assert_eq!(env.modal_log("creates").lines().count(), 2);
+    assert_eq!(env.ssh_calls(), 0);
+}
+
+#[test]
+fn a_pending_kubernetes_run_passes_the_ordered_wait_threshold_without_rerouting() {
+    let env = Env::new();
+    env.write_config(&format!(
+        "{}{}[policy]\nautomatic = true\norder = [{{ destination = 'build', max_wait_secs = 1 }}, {{ destination = 'backup' }}]\n",
+        env.limited_config("kubernetes"),
+        env.policy_fallback(),
+    ));
+    let gate = env.dir.join("schedule");
+    let first_poll_gate = env.fifo("first-poll");
+    let child = PendingRun::start(&env, &gate, &first_poll_gate);
+    await_polls(&env, 1);
+    let ps = env.report("ps");
+    let id = &ps[0]["id"];
+
+    // A real SQLite reader allows policy to read slots but keeps its first observation from committing.
+    let mut db = rusqlite::Connection::open(env.database()).unwrap();
+    let reader = db.transaction().unwrap();
+    let count: u32 = reader.query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 1);
+    let writer = rusqlite::Connection::open(env.database()).unwrap();
+    writer.busy_timeout(Duration::ZERO).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE; UPDATE runs SET exit_code = 99;").unwrap();
+    let error = writer.execute_batch("COMMIT").unwrap_err();
+    assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+    writer.execute_batch("ROLLBACK").unwrap();
+
+    release_gate(&first_poll_gate);
+    await_polls(&env, 3);
+    reader.commit().unwrap();
+    let live = await_observation(&env, id, "kubernetes_pending", "backup");
+    let obs = live["observations"].as_array().unwrap();
+    assert!(
+        obs.iter().any(|o| {
+            o["stage"] == "kubernetes_pending"
+                && o["destination"] == "build"
+                && o["elapsed_wait_ms"].as_i64().is_some_and(|ms| ms < 1000)
+        }),
+        "{live}"
+    );
+    assert_eq!(obs[0]["destination"], "build");
+    assert_eq!(obs.last().unwrap()["excluded"], json!({"build": "wait_threshold_reached"}));
+    assert!(obs.last().unwrap()["elapsed_wait_ms"].as_i64().unwrap() >= 1000);
+    assert_eq!(env.calls("create"), 1);
+    assert_eq!(env.calls("delete"), 0);
+    assert_eq!(env.ssh_calls(), 0);
+    File::create(gate).unwrap();
+    let out = child.finish();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.calls("create"), 1);
+    assert_eq!(env.calls("delete"), 1);
+    assert_eq!(env.ssh_calls(), 0);
+}
+
+#[test]
+fn automatic_routing_waits_on_a_full_local_slot_before_falling_back() {
+    let env = Env::modal();
+    env.write_config(&env.automatic_order("modal", 1));
+    let (holder, gate) = env.blocked_run_with(&["--destination", "build"], &[]);
+    let holder_id = env.report("ps")[0]["id"].clone();
+    let mut cmd = env.command("run", &[("FAKE_SSH_PLATFORM", "Linux x86_64")], &["cat", "a.txt"]);
+    cmd.stdout(Stdio::piped());
+    let queued = PendingRun(Some(await_local_queue(cmd)));
+    env.write("a.txt", "edited while queued\n");
+    let active = env.report("ps");
+    let id = &active.as_array().unwrap().iter().find(|r| r["id"] != holder_id).unwrap()["id"];
+    await_observation(&env, id, "local_queue", "backup");
+    let out = queued.finish();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "one\n");
+    let explanation = env.explain(id);
+    let observations = explanation["observations"].as_array().unwrap();
+    assert_eq!(explanation["destination"], "backup");
+    assert_eq!(observations[0]["destination"], "build");
+    let switch = observations.last().unwrap();
+    assert_eq!(switch["action"], "switched");
+    assert_eq!(switch["from_destination"], "build");
+    assert_eq!(switch["excluded"], json!({"build": "wait_threshold_reached"}));
+    assert!(switch["elapsed_wait_ms"].as_u64().unwrap() >= 1000);
+    assert!(env.report("fleet").as_array().unwrap().iter().all(|row| row["queued"] == 0));
+    assert_eq!(env.modal_log("creates").lines().count(), 1);
+    drop(gate);
+    assert!(holder.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn automatic_routing_takes_the_slot_if_it_frees_before_the_deadline() {
+    let env = Env::modal();
+    env.write_config(&env.automatic_order("modal", 30));
+    let (holder, gate) = env.blocked_run_with(&["--destination", "build"], &[]);
+    let queued = await_local_queue(env.command("run", &[], &["true"]));
+    let ps = env.report("ps");
+    let id = &ps.as_array().unwrap().iter().find(|r| r["reservation"] == "queued").unwrap()["id"];
+    let explanation = await_observation(&env, id, "local_queue", "build");
+    assert_eq!(explanation["observations"][1]["action"], "keep_waiting");
+    assert_eq!(env.modal_log("creates").lines().count(), 1);
+    drop(gate);
+    assert!(holder.wait_with_output().unwrap().status.success());
+    let out = queued.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.explain(id)["destination"], "build");
+    assert_eq!(env.modal_log("creates").lines().count(), 2);
+    assert_eq!(env.ssh_calls(), 0);
+}
+
+#[test]
+fn automatic_routing_confirms_unlimited_kubernetes_withdrawal_before_using_modal() {
+    let env = Env::modal();
+    let head = env.git(&env.repo(), &["rev-parse", "HEAD"]);
+    env.write_config(&format!(
+        "{}[destinations.build.kubernetes]\nregistry = 'fleet.example'\n{}[destinations.cloud.modal]\n\
+         [policy]\nautomatic = true\norder = [{{destination = 'build', max_wait_secs = 0}}, {{destination = 'cloud'}}]\n",
+        env.allow("build"), env.allow("cloud"),
+    ));
+    let poll = env.fifo("first-poll");
+    let delete = env.fifo("confirm-delete");
+    let child = PendingRun(Some(
+        env.command(
+            "run",
+            &[
+                ("FAKE_PENDING_POLLS", "100"),
+                ("FAKE_FIRST_POLL_GATE", poll.to_str().unwrap()),
+                ("FAKE_DELETE_GATE", delete.to_str().unwrap()),
+            ],
+            &["cat", "a.txt"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    ));
+    await_polls(&env, 1);
+    let id = &env.report("ps")[0]["id"];
+    env.write("a.txt", "edited during Kubernetes wait\n");
+    env.git(&env.repo(), &["add", "a.txt"]);
+    env.git(&env.repo(), &["commit", "-qm", "new head"]);
+    release_gate(&poll);
+    let explanation = await_observation(&env, id, "kubernetes_pending", "cloud");
+    assert_eq!(explanation["observations"].as_array().unwrap().last().unwrap()["action"], "switch_requested");
+    assert_eq!(explanation["destination"], "build");
+    assert_eq!(env.modal_log("calls"), "");
+    release_gate(&delete);
+    let out = child.finish();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "one\n");
+    assert!(
+        env.modal_log("calls")
+            .lines()
+            .any(|line| line.starts_with("base-get ") && line.split_whitespace().nth(2) == Some(head.as_str()))
+    );
+    assert_eq!(env.calls("exec"), 0);
+    assert_eq!(env.calls("delete"), 1);
+    assert!(env.state().join("deleted_confirmed").exists());
+    assert_eq!(env.explain(id)["destination"], "cloud");
+    assert!(env.refs().is_empty());
+}
+
+#[test]
+fn automatic_routing_fails_closed_when_kubernetes_withdrawal_cannot_be_confirmed() {
+    for limited in [false, true] {
+        let env = Env::new();
+        let config = env.automatic_order("kubernetes", 0);
+        let config = if limited {
+            config
+        } else {
+            let (limits, rest) = config.split_once("[destinations.build.limits]").unwrap();
+            format!("{limits}[destinations.backup]{}", rest.split_once("[destinations.backup]").unwrap().1)
+        };
+        env.write_config(&config);
+        let out = env.run(&[("FAKE_PENDING_POLLS", "100"), ("FAKE_PODS_REMAIN", "1")], &["true"]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(
+            stderr(&out).contains("not switching destinations") && stderr(&out).contains("cannot confirm removal"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(env.calls("delete"), 1);
+        assert_eq!(env.calls("exec"), 0);
+        assert_eq!(env.ssh_calls(), 0);
+        let explanation = env.explain(&env.report("history")[0]["id"]);
+        assert_eq!(explanation["destination"], "build");
+        assert_eq!(explanation["observations"].as_array().unwrap().last().unwrap()["action"], "withdrawal_unconfirmed");
+        assert_eq!(env.report("fleet")[0]["occupied"], i32::from(limited));
+    }
+}
+
+#[test]
+fn automatic_routing_does_not_fall_back_after_an_unacknowledged_create() {
+    let env = Env::new();
+    env.write_config(&env.automatic_order("kubernetes", 0));
+    let out = env.run(&[("FAKE_CREATE_LOST", "1")], &["true"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("remote creation was not acknowledged"), "{}", stderr(&out));
+    assert_eq!(env.calls("delete"), 0);
+    assert_eq!(env.ssh_calls(), 0);
+    assert_eq!(env.report("fleet")[0]["unconfirmed"].as_array().unwrap().len(), 1);
+    let explanation = env.explain(&env.report("history")[0]["id"]);
+    assert_eq!(explanation["destination"], "build");
+    assert_eq!(explanation["observations"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn external_routing_reconsiders_pending_but_cannot_cycle() {
+    let env = Env::new();
+    let program = env.policy_program(
+        r#"
+        IFS= read -r req || exit 4
+        case "$req" in
+          *'"stage":"run","elapsed_wait_ms":0,"destination":null'*) choice=build ;;
+          *'"destination":"build","candidates"'*)
+            if [ ! -f "$0.switch" ]; then
+              printf '%s' '{"action":"wait"}'
+              exit 0
+            fi
+            choice=backup ;;
+          *'"destination":"backup","candidates"'*) choice=build ;;
+          *) exit 5 ;;
+        esac
+        printf '{"destination":"%s"}\n' "$choice"
+    "#,
+    );
+    env.write_config(&format!(
+        "{}{}[destinations.backup.kubernetes]\nregistry = 'backup.example'\n[policy]\nautomatic = true\nprogram = {program:?}\n",
+        env.limited_config("kubernetes"), env.allow("backup"),
+    ));
+    let gate = env.dir.join("ready");
+    let child = PendingRun(Some(
+        env.command("run", &[("FAKE_PENDING_GATE", gate.to_str().unwrap())], &["echo", "ran"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    await_polls(&env, 1);
+    let id = &env.report("ps")[0]["id"];
+    let waiting = await_policy_observation(&env, id, |o| {
+        o["stage"] == "kubernetes_pending" && o["action"] == "keep_waiting" && o["decision"] == "wait_requested"
+    });
+    assert_eq!(waiting["destination"], "build");
+    assert_eq!(env.calls("create"), 1);
+    assert_eq!(env.calls("delete"), 0);
+    File::create(program.with_extension("switch")).unwrap();
+    await_policy_observation(&env, id, |o| {
+        o["action"] == "keep_waiting"
+            && o["decision"] == "ineligible_recommendation"
+            && o["from_destination"] == "backup"
+            && o["excluded"]["build"] == "already_tried"
+    });
+    assert_eq!(env.calls("create"), 2);
+    assert_eq!(env.calls("exec"), 0);
+    File::create(gate).unwrap();
+    let out = child.finish();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "ran\n");
+    assert_eq!(env.calls("create"), 2);
+    assert_eq!(env.explain(id)["destination"], "backup");
+    assert!(env.report("fleet").as_array().unwrap().iter().all(|row| row["occupied"] == 0));
+}
+
+#[test]
+fn external_startup_wait_can_select_or_end_without_starting_a_job() {
+    for (reply, action, decision) in [
+        (r#"{"destination":"build"}"#, "selected", "recommended"),
+        (r#"{"destination":null}"#, "no_selection", "abstained"),
+        ("not JSON", "no_selection", "invalid_response"),
+    ] {
+        let env = Env::new();
+        let program = env.policy_program(&format!(
+            r#"
+            IFS= read -r req || exit 4
+            case "$req" in
+              *'"stage":"run","elapsed_wait_ms":0,"destination":null'*) printf '%s' '{{"action":"wait"}}' ;;
+              *'"stage":"run"'*'"destination":null'*) printf '%s' '{reply}' ;;
+              *) exit 5 ;;
+            esac
+            "#,
+        ));
+        env.write_config(&format!(
+            "{}[policy]\nautomatic = true\nprogram = {program:?}\n",
+            env.limited_config("kubernetes")
+        ));
+        let out = env.run(&[], &["true"]);
+        let history = env.report("history");
+        let explanation = env.explain(&history[0]["id"]);
+        let observations = explanation["observations"].as_array().unwrap();
+        assert_eq!(observations[0]["decision"], "wait_requested", "{explanation}");
+        assert_eq!(observations[0]["action"], "keep_waiting");
+        assert!(observations[0]["from_destination"].is_null());
+        let end = observations.last().unwrap();
+        assert_eq!(end["decision"], decision);
+        assert_eq!(end["action"], action);
+        assert!(end["elapsed_wait_ms"].as_u64().unwrap() >= 1000);
+        assert_eq!(out.status.success(), action == "selected", "{}", stderr(&out));
+        assert_eq!(env.calls("create"), usize::from(action == "selected"));
+    }
+}
+
+#[test]
+fn startup_policy_can_wait_with_no_slots_without_reserving_and_can_be_cancelled() {
+    for cancel in [false, true] {
+        let env = Env::new();
+        let fleet = env.limited_config("kubernetes");
+        env.write_config(&fleet);
+        let (holder, gate) = env.blocked_run_with(&["--destination", "build"], &[]);
+        let original_refs = env.refs();
+        let program = env.policy_program(
+            r#"
+            IFS= read -r req || exit 4
+            case "$req" in
+              *'"candidates":[]'*) printf '%s' '{"action":"wait"}' ;;
+              *) printf '%s' '{"destination":"build"}' ;;
+            esac
+            "#,
+        );
+        env.write_config(&format!("{fleet}[policy]\nautomatic = true\nprogram = {program:?}\n"));
+        let child = PendingRun(Some(env.command("run", &[], &["true"]).stderr(Stdio::piped()).spawn().unwrap()));
+        let until = Instant::now() + Duration::from_secs(8);
+        let waiting = loop {
+            let ps = env.report("ps");
+            if let Some(run) = ps.as_array().unwrap().iter().find(|row| phases(row).last() == Some(&"policy_wait")) {
+                break run.clone();
+            }
+            assert!(Instant::now() < until, "{ps}");
+        };
+        let id = &waiting["id"];
+        assert!(waiting["destination"].is_null());
+        assert!(waiting["reservation"].is_null());
+        let explanation = env.explain(id);
+        assert_eq!(explanation["observations"][0]["decision"], "wait_requested");
+        assert_eq!(explanation["observations"][0]["excluded"], json!({"build": "local_slots_unavailable"}));
+        assert_eq!(env.calls("create"), 1);
+        assert_eq!(env.refs(), original_refs);
+        if cancel {
+            let pid = child.0.as_ref().unwrap().id().to_string();
+            assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+            assert_eq!(child.finish().status.code(), Some(130));
+            assert_eq!(env.report("history")[0]["outcome"], "cancelled");
+            assert!(env.explain(id)["destination"].is_null());
+            assert_eq!(env.calls("create"), 1);
+            drop(gate);
+            assert!(holder.wait_with_output().unwrap().status.success());
+        } else {
+            drop(gate);
+            assert!(holder.wait_with_output().unwrap().status.success());
+            let out = child.finish();
+            assert!(out.status.success(), "{}", stderr(&out));
+            let final_decision = env.explain(id)["observations"].as_array().unwrap().last().unwrap().clone();
+            assert_eq!(final_decision["destination"], "build");
+            assert_eq!(final_decision["action"], "selected");
+            assert!(final_decision["elapsed_wait_ms"].as_u64().unwrap() >= 1000);
+            assert_eq!(env.calls("create"), 2);
+        }
+    }
+}
+
+#[test]
+fn startup_policy_cannot_wait_without_an_authorized_destination() {
+    let env = Env::new();
+    let program = env.policy_program("printf hit > \"$0.hit\"; printf '%s' '{\"action\":\"wait\"}'");
+    env.write_config(&format!(
+        "[destinations.private.kubernetes]\nregistry = 'fleet.example'\n[policy]\nautomatic = true\nprogram = {program:?}\n",
+    ));
+    let out = env.run(&[], &["true"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let history = env.report("history");
+    let explanation = env.explain(&history[0]["id"]);
+    assert_eq!(explanation["observations"][0]["decision"], "no_eligible_destination");
+    assert_eq!(explanation["observations"][0]["excluded"], json!({"private": "repo_not_allowed"}));
+    assert!(!program.with_extension("hit").exists());
+    assert_eq!(env.calls("create"), 0);
+}
+
+#[test]
+fn automatic_external_failure_starts_nothing_and_is_explained() {
+    let env = Env::new();
+    for (reply, decision) in [
+        ("{\"destination\":null}", "abstained"),
+        ("{\"destination\":\"private\"}", "ineligible_recommendation"),
+        ("not JSON", "invalid_response"),
+    ] {
+        let program = env.policy_program(&format!("IFS= read -r req || exit 4\nprintf '%s' '{reply}'"));
+        env.write_config(&format!(
+            "{}[destinations.private.ssh]\nhost = 'private'\nos = 'linux'\narch = 'amd64'\n\
+             [policy]\nautomatic = true\nprogram = {program:?}\n",
+            env.limited_config("kubernetes"),
+        ));
+        let out = env.run(&[], &["true"]);
+        assert!(!out.status.success(), "{}", stderr(&out));
+        let explanation = env.explain(&env.report("history")[0]["id"]);
+        assert!(explanation["destination"].is_null());
+        assert_eq!(explanation["policy_mode"], "automatic");
+        assert_eq!(explanation["observations"][0]["action"], "no_selection");
+        assert_eq!(explanation["observations"][0]["decision"], decision);
+    }
+    assert_eq!(env.calls("create"), 0);
+    assert_eq!(env.ssh_calls(), 0);
+    assert!(env.refs().is_empty());
+}
+
+#[test]
+fn preemption_retries_the_original_snapshot_on_the_same_destination() {
+    let env = Env::new();
+    env.write_config(&env.automatic_order("kubernetes", 0));
+    let preempt = env.fifo("preempt");
+    let retry = env.dir.join("retry-ready");
+    let child = PendingRun(Some(
+        env.command(
+            "run",
+            &[
+                ("FAKE_PREEMPT_ONCE", "1"),
+                ("FAKE_PREEMPT_GATE", preempt.to_str().unwrap()),
+                ("FAKE_RETRY_PENDING_GATE", retry.to_str().unwrap()),
+            ],
+            &["cat", "a.txt"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    ));
+    let until = Instant::now() + Duration::from_secs(8);
+    while !env.state().join("preempt_done").exists() {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    env.write("a.txt", "edited after command started\n");
+    release_gate(&preempt);
+    await_polls(&env, 3);
+    assert_eq!(env.calls("create"), 2);
+    File::create(retry).unwrap();
+    let out = child.finish();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "one\n");
+    assert_eq!(env.ssh_calls(), 0);
+    let history = env.report("history");
+    assert_eq!(history[0]["destination"], "build");
+    assert_eq!(phases(&history[0]).iter().filter(|&&phase| phase == "snapshot").count(), 1);
+    assert_eq!(env.explain(&history[0]["id"])["observations"].as_array().unwrap().len(), 1);
+    assert!(env.refs().is_empty());
+}
+
+#[test]
+fn a_panicking_pending_test_cancels_and_reaps_its_child() {
+    let env = Env::new();
+    env.write_config(&env.limited_config("kubernetes"));
+    let child = PendingRun::start(&env, &env.dir.join("schedule"), &env.fifo("first-poll"));
+    await_polls(&env, 1);
+    let pid = child.0.as_ref().unwrap().id() as i32;
+    let panic = std::panic::catch_unwind(move || {
+        let _guard = child;
+        panic!("force unwind while the Kubernetes run is pending");
+    });
+    assert!(panic.is_err());
+    // SAFETY: waitpid is scoped to the test's own child and does not dereference a status pointer.
+    assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) }, -1);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+    assert_eq!(env.calls("delete"), 1);
+    assert_eq!(env.report("history")[0]["outcome"], "cancelled");
+}
+
+#[test]
+fn external_policy_gets_only_sanitized_run_and_wait_facts() {
+    let env = Env::new();
+    let program = env.policy_program(
+        r#"
+        [ "$#" = 0 ] && [ "$(pwd)" = / ] || exit 4
+        [ -z "${HOME+x}${KUBECONFIG+x}${SSH_AUTH_SOCK+x}${POLICY_SECRET+x}${XDG_CONFIG_HOME+x}" ] || exit 5
+        IFS= read -r req || exit 6
+        case "$req" in
+          *'"stage":"run"'*) printf '%s\n' "$req" > "$0.run" ;;
+          *'"stage":"kubernetes_pending"'*) printf '%s\n' "$req" > "$0.wait" ;;
+          *) exit 7 ;;
+        esac
+        printf '%s\n' '{"destination":"backup"}'
+    "#,
+    );
+    env.write_config(&format!(
+        "{}{}[destinations.private.ssh]\nhost = 'private-host-marker'\nos = 'linux'\narch = 'amd64'\n\
+         [policy]\nprogram = {program:?}\n",
+        env.limited_config("kubernetes"),
+        env.policy_fallback(),
+    ));
+    env.git(&env.repo(), &["remote", "set-url", "origin", "https://credential-marker@example.com/acme/widget.git"]);
+    let out = env
+        .limited(
+            "run",
+            &[
+                ("FAKE_PENDING_POLLS", "1"),
+                ("POLICY_SECRET", "environment-marker"),
+                ("KUBECONFIG", "config-marker"),
+                ("SSH_AUTH_SOCK", "socket-marker"),
+            ],
+            &["sh", "-c", "true", "argument-marker"],
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    for (ext, stage) in [("run", "run"), ("wait", "kubernetes_pending")] {
+        let text = std::fs::read_to_string(program.with_extension(ext)).unwrap();
+        let query: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            query,
+            json!({
+                "version": 1, "stage": stage, "elapsed_wait_ms": query["elapsed_wait_ms"], "destination": "build",
+                "candidates": [
+                    {"destination": "backup", "backend": "ssh", "os": "linux", "arch": ["amd64"]},
+                    {"destination": "build", "backend": "kubernetes", "os": "linux", "arch": ["amd64"]},
+                ],
+            })
+        );
+        assert!(!text.contains("marker") && !text.contains("insufficient memory"));
+    }
+    let result = env.explain(&env.report("history")[0]["id"]);
+    assert_eq!(result["observations"][0]["destination"], "backup");
+    assert_eq!(result["observations"][1]["stage"], "kubernetes_pending");
+    assert_eq!(result["observations"][1]["destination"], "backup");
+    assert_eq!(env.calls("create"), 1);
+    assert_eq!(env.ssh_calls(), 0);
+}
+
+#[test]
+fn external_policy_results_are_bounded_and_do_not_override_the_explicit_run() {
+    let env = Env::new();
+    let gate = env.fifo("policy-gate");
+    for (body, decision) in [
+        ("printf '%s' 'unparseable-marker'", "invalid_response"),
+        (r#"printf '%s' '{"destination":"build","reason":"free-text-marker"}'"#, "invalid_response"),
+        (r#"printf '%s' '{"destination":"unknown-marker"}'"#, "ineligible_recommendation"),
+        (r#"printf '%s' '{"destination":"private"}'"#, "ineligible_recommendation"),
+        (r#"printf '%s' '{"destination":null}'"#, "abstained"),
+        (r#"printf '%s' '{"action":"wait"}'"#, "wait_requested"),
+        (r#"printf '%s' '{"action":"wait","destination":"build"}'"#, "invalid_response"),
+        ("echo log-marker >&2; exit 9", "program_failed"),
+        ("printf '%17000s' ''", "output_too_large"),
+        ("/bin/sh -c 'IFS= read -r line < \"$1\"' sh \"${0%/*}/policy-gate\"", "program_timed_out"),
+    ] {
+        let program = env.policy_program(&format!("IFS= read -r req || exit 8\n{body}"));
+        env.write_config(&format!(
+            "{}[destinations.private.ssh]\nhost = 'private'\nos = 'linux'\narch = 'amd64'\n\
+             [policy]\nprogram = {program:?}\n",
+            env.limited_config("kubernetes"),
+        ));
+        let start = Instant::now();
+        let out = env.limited("run", &[], &["true"]).output().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(8), "{decision}");
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(!stderr(&out).contains("marker"));
+        let explanation = env.explain(&env.report("history")[0]["id"]);
+        let result = &explanation["observations"][0];
+        assert_eq!(result["decision"], decision, "{explanation}");
+        assert!(result["destination"].is_null());
+        assert!(!explanation.to_string().contains("marker"));
+    }
+    assert_eq!(env.calls("create"), 10);
+    assert_eq!(env.ssh_calls(), 0);
+    assert!(gate.exists());
+}
+
+#[test]
+fn untrusted_or_unavailable_policy_is_not_run_and_warm_is_never_observed() {
+    let env = Env::modal();
+    let program = env.policy_program("printf hit > \"$0.hit\"; printf '%s' '{\"destination\":\"build\"}'");
+    let fleet = env.limited_config("modal");
+    for (policy, decision) in [
+        ("program = './policy with spaces'".to_owned(), "invalid_policy"),
+        ("order = [{destination = 'unknown'}]".to_owned(), "invalid_policy"),
+        (format!("program = {:?}", env.dir.join("missing")), "program_unavailable"),
+    ] {
+        env.write_config(&format!("{fleet}[policy]\n{policy}\n"));
+        let out = env.limited("run", &[], &["true"]).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let result = env.explain(&env.report("history")[0]["id"]);
+        assert_eq!(result["observations"][0]["decision"], decision);
+    }
+    env.write_config(&format!("{fleet}[policy]\nautomatic = true\nprogram = {program:?}\n"));
+    let out = env.warm(&[], &["true"]);
+    assert!(!out.status.success() && stderr(&out).contains("requires --destination"));
+    let out = env.limited("warm", &[], &["true"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let explanation = env.explain(&env.report("history")[0]["id"]);
+    assert_eq!(explanation["kind"], "warm");
+    assert!(explanation["policy_mode"].is_null());
+    assert_eq!(explanation["observations"], json!([]));
+    env.write_config(&fleet);
+    let repo = env.read("offload.toml");
+    env.write("offload.toml", &format!("{repo}[policy]\nprogram = {program:?}\n"));
+    let out = env.limited("run", &[], &["true"]).output().unwrap();
+    assert!(!out.status.success() && stderr(&out).contains("unknown field `policy`"));
+    assert!(!program.with_extension("hit").exists());
+}
+
+#[test]
+fn explain_migrates_a_version_two_ledger_and_rejects_unknown_ids() {
+    let env = Env::new();
+    assert!(env.run(&[], &["true"]).status.success());
+    let original = env.report("history");
+    let db = rusqlite::Connection::open(env.database()).unwrap();
+    db.execute_batch("DROP TABLE observations; PRAGMA user_version = 2;").unwrap();
+    let explanation = env.explain(&original[0]["id"]);
+    assert_eq!(explanation["destination"], "kubernetes");
+    assert_eq!(explanation["observations"], json!([]));
+    assert_eq!(env.report("history"), original);
+    let out = env.cli().current_dir(&env.dir).args(["explain", "does-not-exist"]).output().unwrap();
+    assert!(!out.status.success() && stderr(&out).contains("unknown run"));
+}
+
+#[test]
+fn a_named_destination_allows_linked_worktrees_but_not_other_clones() {
+    let env = Env::new();
+    let alias = env.dir.join("git-alias");
+    std::os::unix::fs::symlink(env.repo().join(".git"), &alias).unwrap();
+    env.write_config(&format!(
+        "[destinations.build]\nallow_repos = [{alias:?}]\n[destinations.build.kubernetes]\nregistry = 'fleet.example'\n\
+         [destinations.private.kubernetes]\nregistry = 'fleet.example'\n"
+    ));
+    let linked = env.dir.join("linked worktree");
+    env.git(&env.repo(), &["worktree", "add", "--detach", linked.to_str().unwrap()]);
+    let out = env
+        .command_with("run", &["--destination", "build"], &[], &["cat", "a.txt"])
+        .current_dir(&linked)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "one\n");
+
+    let clone = env.dir.join("another-clone");
+    env.git(&env.dir, &["clone", "-q", env.repo().to_str().unwrap(), clone.to_str().unwrap()]);
+    let origin = env.git(&env.repo(), &["remote", "get-url", "origin"]);
+    env.git(&clone, &["remote", "set-url", "origin", &origin]);
+    std::fs::write(
+        clone.join("offload.toml"),
+        format!("image = 'base/widget:main'\n[destinations.build]\nallow_repos = [{:?}]\n", clone.join(".git")),
+    )
+    .unwrap();
+    let out =
+        env.command_with("run", &["--destination", "build"], &[], &["true"]).current_dir(&clone).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("is not allowed for destination \"build\""), "{}", stderr(&out));
+    let out = env.run_with(&["--destination", "private"], &["true"]);
+    assert!(stderr(&out).contains("is not allowed for destination \"private\""), "{}", stderr(&out));
+
+    env.write("offload.toml", "image = 'base/widget:main'\n[destinations.build]\nallow_repos = []\n");
+    let out = env.run_with(&["--destination", "build"], &["true"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("unknown field `destinations`"), "{}", stderr(&out));
+    assert_eq!(env.calls("create"), 1);
+    assert!(env.refs().is_empty());
+}
+
+#[test]
+fn run_requires_an_explicit_known_destination_in_fleet_mode() {
+    let env = Env::new();
+    let settings = format!("{}[destinations.build.kubernetes]\nregistry = 'fleet.example'\n", env.allow("build"));
+    env.write_config(&settings);
+    for (flags, message) in [
+        (&[][..], "requires --destination"),
+        (&["--destination", "kubernetes"][..], "unknown destination"),
+        (&["--destination", "build", "--os", "macos"][..], "--os does not match"),
+    ] {
+        let out = env.run_with(flags, &["true"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr(&out).contains(message), "{}", stderr(&out));
+    }
+    env.write_config(&format!("registry = 'legacy.example'\n{settings}"));
+    let out = env.run(&[], &["true"]);
+    assert!(stderr(&out).contains("cannot be combined with legacy backend settings"), "{}", stderr(&out));
+    assert_eq!(env.calls("create"), 0);
+}
+
+#[test]
+fn named_ssh_selects_the_host_and_checks_os_and_arch_before_upload() {
+    let env = Env::new();
+    env.write("offload.toml", "arch = ['amd64', 'arm64']\n");
+    env.write_config(&format!(
+        "{}[destinations.linux-build.ssh]\nhost = 'ssh-linux'\nos = 'linux'\narch = 'amd64'\nenv = {{TARGET = 'linux'}}\n\
+         {}[destinations.mac-build.ssh]\nhost = 'ssh-mac'\nos = 'macos'\narch = 'arm64'\nenv = {{TARGET = 'macos'}}\n",
+        env.allow("linux-build"), env.allow("mac-build")
+    ));
+    let out = env.run_with(&["--destination", "mac-build", "--arch", "amd64"], &["true"]);
+    assert!(stderr(&out).contains("requires arm64"), "{}", stderr(&out));
+    assert_eq!(env.ssh_calls(), 0);
+    for platform in ["Linux aarch64", "Darwin x86_64"] {
+        let out = env
+            .command_with("run", &["--destination", "mac-build"], &[("FAKE_SSH_PLATFORM", platform)], &["true"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr(&out).contains("expected Darwin arm64"), "{}", stderr(&out));
+        assert!(!env.ssh_dir().join("home/offload").exists());
+        assert!(!env.ssh_dir().join("running").exists());
+    }
+    for (name, platform, target) in [("linux-build", "Linux x86_64", "linux"), ("mac-build", "Darwin arm64", "macos")] {
+        let out = env
+            .command_with(
+                "run",
+                &["--destination", name, "--fetch", "ignored.txt"],
+                &[("FAKE_SSH_PLATFORM", platform)],
+                &["sh", "-c", "echo \"$TARGET\" > ignored.txt"],
+            )
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(env.read("ignored.txt").trim(), target);
+        assert!(env.ssh_jobs().is_empty());
+    }
+    let hosts = std::fs::read_to_string(env.ssh_dir().join("calls")).unwrap();
+    assert_eq!(hosts.lines().collect::<std::collections::BTreeSet<_>>(), ["ssh-linux", "ssh-mac"].into());
+    assert_eq!(env.calls("create"), 0);
+    assert_eq!(env.modal_log("calls"), "");
+}
+
+#[test]
+fn named_modal_warm_requires_an_authorized_target_and_keeps_its_base_separate() {
+    let env = Env::modal();
+    env.write_config(&format!(
+        "{}[destinations.cloud.modal]\napp = 'builds'\nenvironment = 'test-builds'\n\
+         {}[destinations.other.modal]\napp = 'builds'\nenvironment = 'test-builds'\n\
+         [destinations.unapproved.modal]\n\
+         {}[destinations.cluster.kubernetes]\nregistry = 'fleet.example'\n",
+        env.allow("cloud"),
+        env.allow("other"),
+        env.allow("cluster")
+    ));
+    for (flags, message) in [
+        (&[][..], "requires --destination"),
+        (&["--destination", "cluster"][..], "warm needs the modal backend"),
+        (&["--destination", "unapproved"][..], "is not allowed"),
+    ] {
+        let out = env.command_with("warm", flags, &[], &["true"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr(&out).contains(message), "{}", stderr(&out));
+    }
+    assert_eq!(env.modal_log("calls"), "");
+    assert_eq!(env.calls("create"), 0);
+    let out = env
+        .command_with(
+            "warm",
+            &["--destination", "cloud"],
+            &[],
+            &["sh", "-c", "mkdir -p target && echo warm > target/marker"],
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let opts = env.modal_log("options");
+    assert!(opts.lines().all(|l| l == "--app builds --env test-builds"));
+    assert!(
+        env.report("history")
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "warm" && r["destination"] == "cloud" && r["outcome"] == "succeeded")
+    );
+    let out = env.run_with(&["--destination", "other"], &["test", "!", "-e", "target/marker"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = env.run_with(&["--destination", "cloud"], &["cat", "target/marker"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "warm\n");
+}
+
+#[test]
+fn a_named_modal_sandbox_is_not_given_source_if_its_platform_is_wrong() {
+    let env = Env::modal();
+    env.write_config(&format!("{}[destinations.cloud.modal]\n", env.allow("cloud")));
+    let out = env
+        .command_with("run", &["--destination", "cloud"], &[("FAKE_MODAL_PLATFORM", "Linux aarch64")], &["true"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("expected Linux amd64"), "{}", stderr(&out));
+    assert!(!env.modal_dir().join("work").exists());
+    assert!(!env.modal_dir().join("running").exists());
+    assert!(!env.modal_log("terminated").is_empty());
+    assert!(env.refs().is_empty());
+}
+
+#[test]
 fn a_failing_warm_publishes_nothing() {
     let env = Env::modal();
     let out = env.warm(&[], &["sh", "-c", "exit 2"]);
@@ -498,6 +2082,11 @@ fn a_failing_warm_publishes_nothing() {
     assert!(!env.modal_dir().join("bases").exists());
     let images = std::fs::read_dir(env.modal_dir().join("images")).map(|d| d.count()).unwrap_or(0);
     assert_eq!(images, 0);
+    let history = env.report("history");
+    assert_eq!(history[0]["kind"], "warm");
+    assert_eq!(history[0]["outcome"], "command_failed");
+    assert_eq!(history[0]["exit_code"], 2);
+    assert!(!phases(&history[0]).contains(&"publish"));
 }
 
 #[test]
@@ -529,6 +2118,7 @@ fn a_macos_command_streams_its_output_and_leaves_no_job_directory() {
     assert_eq!(env.ssh_jobs(), Vec::<String>::new());
     assert_eq!(env.refs(), Vec::<String>::new());
     assert_eq!(env.calls("create"), 0, "no Kubernetes call");
+    assert_eq!(env.report("history")[0]["destination"], "ssh.macos");
 }
 
 #[test]

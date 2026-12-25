@@ -24,12 +24,30 @@ tar archive on success. Unlike the Git result, these paths replace the local cop
 - **Kubernetes:** A Job keeps a pod available for `kubectl exec`. Placement preferences influence scheduling;
   the node selector and architecture constrain it. A low priority lets other work preempt builds. Kubernetes
   retries are disabled because a replacement pod would lack the checkout. The client can resend it and retry
-  once on preemption. A deadline and a zero TTL bound the lifetime of abandoned jobs.
+  once on preemption, with the original snapshot on the same destination. A deadline and a zero TTL bound the
+  lifetime of abandoned jobs.
 - **Modal:** A Python helper manages a sandbox through the Modal SDK. The sandbox starts from a named image
   or a filesystem snapshot, so a new job need not rebuild its dependencies from scratch.
 - **macOS:** SSH jobs use separate directories under the same account, not separate machines. A process group
   lets cancellation signal the command and its children together. An optional wrapper can queue the command
   without holding a slot during file transfers.
+
+## Selecting a destination
+
+An explicit destination is pinned. Automatic routing is opt-in in the user config and only applies to `run`.
+The evaluator filters by Git common directory grant, OS, architecture, backend requirements and resource limits
+before applying the configured order or invoking a program with sanitized facts. Slot observations inform policy;
+only the ledger's atomic admission may start work on a limited destination. An ordered entry can spend a configured
+amount of time in the local queue or in Kubernetes startup before considering another destination.
+An external policy can request a cancellable startup wait without reserving a slot, even if the candidates are
+all temporarily full. Each reevaluation uses current slot data; a slot must still be acquired atomically.
+
+A switch is only possible while queued or while the acknowledged Kubernetes job has not reached readiness.
+The client cancels its wait and confirms withdrawal before giving up the reservation or admitting elsewhere.
+A lost create acknowledgement or unconfirmed removal never permits a switch. Previously abandoned destinations
+are excluded for that run, and there is no routing after readiness. The immutable snapshot and its base-lookup
+revision are reused across destination attempts and preemption. `offload explain` distinguishes a proposal from
+a confirmed switch without storing scheduler messages or policy program output.
 
 ## Reusing build output
 

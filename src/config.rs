@@ -1,27 +1,34 @@
-use anyhow::{Result, bail};
-use serde::Deserialize;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The kind of machine a job runs on.
-#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(clap::ValueEnum, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum Os {
     #[default]
     Linux,
     Macos,
 }
 
-/// The user's settings: which backend runs jobs and how to reach it.
-#[derive(Debug, Clone)]
-pub struct User {
-    pub backend: BackendConfig,
-    /// Defaults for where Kubernetes jobs land; a repository's `[placement]` overrides them key by key.
-    pub placement: PlacementSettings,
-    /// The `[ssh.macos]` table: where `--os macos` jobs run.
-    pub ssh_macos: Option<SshConfig>,
+#[derive(Debug)]
+pub enum User {
+    Legacy { linux: Box<Destination>, macos: Option<Box<Destination>> },
+    Fleet { destinations: BTreeMap<String, Destination>, policy: Option<crate::policy::Policy> },
 }
 
-/// A Mac reached over ssh.
+#[derive(Debug)]
+pub struct Destination {
+    pub name: String,
+    pub backend: BackendConfig,
+    pub limits: Option<Limits>,
+    placement: PlacementSettings,
+    // None is legacy; an empty fleet allowlist grants no access.
+    allow_repos: Option<Vec<PathBuf>>,
+}
+
+/// A host reached over ssh.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SshConfig {
     /// An ssh destination (a `Host` alias in `~/.ssh/config`).
@@ -53,17 +60,16 @@ struct RawSshHost {
 }
 
 impl SshConfig {
-    fn resolve(raw: RawSshHost) -> Result<SshConfig> {
-        const WHERE: &str = "~/.config/offload/config.toml: ssh.macos";
-        let Some(host) = raw.host.filter(|h| !h.is_empty()) else { bail!("{WHERE}.host is required") };
+    fn resolve(raw: RawSshHost, table: &str) -> Result<SshConfig> {
+        let Some(host) = raw.host.filter(|h| !h.is_empty()) else { bail!("{table}.host is required") };
         let dir = raw.dir.unwrap_or_else(|| "offload".into());
         let stays_inside =
             !dir.is_empty() && Path::new(&dir).components().all(|c| matches!(c, std::path::Component::Normal(_)));
         if !stays_inside {
-            bail!("{WHERE}.dir {dir} must be a relative path without ..");
+            bail!("{table}.dir {dir} must be a relative path without ..");
         }
         if let Some(bad) = raw.env.keys().find(|k| !is_env_name(k)) {
-            bail!("{WHERE}.env: {bad} is not a variable name");
+            bail!("{table}.env: {bad} is not a variable name");
         }
         Ok(SshConfig { host, dir, env: raw.env, wrapper: raw.wrapper })
     }
@@ -79,11 +85,14 @@ fn is_env_name(k: &str) -> bool {
 pub enum BackendConfig {
     Kubernetes { registry: String, kubeconfig: PathBuf, context: Option<String>, namespace: String },
     Modal { app: String, environment: Option<String> },
+    Ssh { config: SshConfig, os: Os, arch: Option<&'static str> },
 }
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawUser {
+    #[serde(default = "default_retention", deserialize_with = "parse_retention")]
+    retention_days: Option<u32>,
     backend: Option<String>,
     registry: Option<String>,
     kubeconfig: Option<String>,
@@ -92,6 +101,55 @@ struct RawUser {
     modal: Option<RawUserModal>,
     ssh: Option<RawSsh>,
     placement: Option<PlacementSettings>,
+    destinations: Option<BTreeMap<String, RawDestination>>,
+    policy: Option<toml::Value>,
+}
+
+fn default_retention() -> Option<u32> {
+    Some(30)
+}
+
+fn parse_retention<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u32>, D::Error> {
+    match toml::Value::deserialize(input)? {
+        toml::Value::String(s) if s == "forever" => Ok(None),
+        toml::Value::Integer(days) if u32::try_from(days).is_ok() => Ok(Some(days as u32)),
+        _ => Err(serde::de::Error::custom("retention_days must be a nonnegative integer or \"forever\"")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDestination {
+    #[serde(default)]
+    allow_repos: Vec<String>,
+    limits: Option<Limits>,
+    kubernetes: Option<RawKubernetes>,
+    modal: Option<RawUserModal>,
+    ssh: Option<RawNamedSsh>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKubernetes {
+    registry: String,
+    kubeconfig: Option<String>,
+    context: Option<String>,
+    namespace: Option<String>,
+    #[serde(default)]
+    placement: PlacementSettings,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNamedSsh {
+    os: Os,
+    arch: String,
+    host: String,
+    dir: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    wrapper: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -169,6 +227,56 @@ impl Placement {
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub max_concurrent: u32,
+    max_cpu: f64,
+    max_memory_mib: u64,
+    max_ephemeral_storage_mib: Option<u64>,
+    max_cargo_jobs: u32,
+    max_timeout_secs: u32,
+}
+
+impl Limits {
+    fn validate(&self, backend: &BackendConfig) -> Result<()> {
+        if self.max_concurrent == 0
+            || !(self.max_cpu.is_finite() && self.max_cpu > 0.0)
+            || self.max_memory_mib == 0
+            || self.max_ephemeral_storage_mib == Some(0)
+            || self.max_cargo_jobs == 0
+            || self.max_timeout_secs == 0
+        {
+            bail!("limits must be finite and positive");
+        }
+        if matches!(backend, BackendConfig::Kubernetes { .. }) != self.max_ephemeral_storage_mib.is_some() {
+            bail!("limits.max_ephemeral_storage_mib is required for Kubernetes and unsupported elsewhere");
+        }
+        Ok(())
+    }
+
+    fn check(&self, r: &Resources, backend: &BackendConfig) -> Result<()> {
+        fn cap<T: PartialOrd + std::fmt::Display>(field: &str, request: T, max: T) -> Result<()> {
+            if request > max {
+                bail!("request exceeds limits.{field}: {request} > {max}");
+            }
+            Ok(())
+        }
+        let cpu = match backend {
+            BackendConfig::Modal { .. } => r.cpu.max(f64::from(r.cargo_jobs)),
+            _ => r.cpu,
+        };
+        cap("max_cpu", cpu, self.max_cpu)?;
+        cap("max_memory_mib", r.memory_mib, self.max_memory_mib)?;
+        cap("max_cargo_jobs", r.cargo_jobs, self.max_cargo_jobs)?;
+        cap("max_timeout_secs", r.timeout, u64::from(self.max_timeout_secs))?;
+        if let Some(max) = self.max_ephemeral_storage_mib {
+            cap("max_ephemeral_storage_mib", quantity_mib("resources.ephemeral_storage", &r.ephemeral_storage)?, max)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawResources {
@@ -182,7 +290,7 @@ struct RawResources {
 /// What a job gets, from the repository's `[resources]` table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resources {
-    /// CPUs requested. Kubernetes sets no CPU limit; on Modal the sandbox may burst to `cargo_jobs` CPUs.
+    /// CPUs requested. Kubernetes sets no CPU limit; Modal sets its limit to `max(cpu, cargo_jobs)`.
     pub cpu: f64,
     /// Memory request and limit, as Kubernetes writes it (`6Gi`).
     pub memory: String,
@@ -202,8 +310,8 @@ fn quantity_mib(what: &str, q: &str) -> Result<u64> {
         (_, Some(n)) => (n, 1),
         _ => bail!("offload.toml: {what} {q} must be a whole number of Mi or Gi (6Gi)"),
     };
-    match digits.parse::<u64>() {
-        Ok(n) if n > 0 => Ok(n * unit),
+    match digits.parse::<u64>().ok().and_then(|n| n.checked_mul(unit)) {
+        Some(n) if n > 0 => Ok(n),
         _ => bail!("offload.toml: {what} {q} must be a whole number of Mi or Gi (6Gi)"),
     }
 }
@@ -255,41 +363,241 @@ fn expand(path: &str) -> PathBuf {
     }
 }
 
+impl BackendConfig {
+    fn kubernetes(
+        registry: String,
+        kubeconfig: Option<String>,
+        context: Option<String>,
+        namespace: Option<String>,
+    ) -> Self {
+        Self::Kubernetes {
+            registry,
+            kubeconfig: kubeconfig.map(|k| expand(&k)).unwrap_or_else(|| config_dir().join("kubeconfig")),
+            context: context.filter(|c| !c.is_empty()),
+            namespace: namespace.filter(|n| !n.is_empty()).unwrap_or_else(|| "offload".into()),
+        }
+    }
+
+    fn modal(raw: RawUserModal) -> Self {
+        Self::Modal {
+            app: raw.app.filter(|a| !a.is_empty()).unwrap_or_else(|| "offload".into()),
+            environment: raw.environment.filter(|e| !e.is_empty()),
+        }
+    }
+}
+
 impl User {
-    pub fn load() -> Result<User> {
-        let path = config_dir().join("config.toml");
-        let raw: RawUser = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => RawUser::default(),
-            Err(e) => bail!("{}: {e}", path.display()),
+    pub fn select(&self, name: Option<&str>, os: Option<Os>, warm: bool) -> Result<&Destination> {
+        let selected = match self {
+            Self::Fleet { destinations, .. } => {
+                let Some(name) = name else { bail!("fleet configuration requires --destination") };
+                destinations.get(name).with_context(|| format!("unknown destination {name:?}"))?
+            }
+            Self::Legacy { linux, macos } => {
+                if name.is_some() {
+                    bail!("--destination requires [destinations] in the user config");
+                }
+                match os.unwrap_or_default() {
+                    Os::Linux => linux,
+                    Os::Macos => macos.as_ref().context("~/.config/offload/config.toml has no [ssh.macos]")?,
+                }
+            }
         };
-        Self::from_raw(raw)
+        if os.is_some_and(|want| want != selected.os()) {
+            bail!("--os does not match destination {:?}", selected.name);
+        }
+        if warm && !matches!(selected.backend, BackendConfig::Modal { .. }) {
+            bail!("warm needs the modal backend");
+        }
+        Ok(selected)
+    }
+
+    pub(crate) fn retention_days() -> Result<Option<u32>> {
+        Ok(Self::read_raw()?.map_or_else(default_retention, |raw| raw.retention_days))
+    }
+
+    pub fn configured_destinations() -> Result<Vec<String>> {
+        let Some(raw) = Self::read_raw()? else { return Ok(Vec::new()) };
+        Ok(match Self::from_raw(raw)? {
+            Self::Legacy { linux, macos } => std::iter::once(linux.name).chain(macos.map(|d| d.name)).collect(),
+            Self::Fleet { destinations, .. } => destinations.into_keys().collect(),
+        })
+    }
+
+    fn read_raw() -> Result<Option<RawUser>> {
+        let path = config_dir().join("config.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let raw: RawUser = toml::from_str(&text).with_context(|| format!("{}", path.display()))?;
+                if raw.destinations.is_some() && !path.is_absolute() {
+                    bail!("fleet configuration must come from an absolute user config path");
+                }
+                Ok(Some(raw))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("{}", path.display())),
+        }
+    }
+
+    pub fn load() -> Result<User> {
+        Self::from_raw(Self::read_raw()?.unwrap_or_default())
     }
 
     fn from_raw(raw: RawUser) -> Result<User> {
-        let backend = match raw.backend.as_deref().filter(|b| !b.is_empty()) {
+        if let Some(destinations) = raw.destinations {
+            if raw.backend.is_some()
+                || raw.registry.is_some()
+                || raw.kubeconfig.is_some()
+                || raw.context.is_some()
+                || raw.namespace.is_some()
+                || raw.modal.is_some()
+                || raw.ssh.is_some()
+                || raw.placement.is_some()
+            {
+                bail!("[destinations] cannot be combined with legacy backend settings");
+            }
+            let destinations = destinations
+                .into_iter()
+                .map(|(name, raw)| {
+                    let destination =
+                        Destination::from_raw(&name, raw).with_context(|| format!("destinations.{name}"))?;
+                    Ok((name, destination))
+                })
+                .collect::<Result<_>>()?;
+            let policy = raw.policy.map(|value| crate::policy::Policy::parse(value, &destinations));
+            return Ok(Self::Fleet { destinations, policy });
+        }
+        let (name, backend) = match raw.backend.as_deref().filter(|b| !b.is_empty()) {
             None | Some("kubernetes") => {
                 let Some(registry) = raw.registry.filter(|r| !r.is_empty()) else {
                     bail!("~/.config/offload/config.toml has no registry");
                 };
-                BackendConfig::Kubernetes {
-                    registry,
-                    kubeconfig: raw.kubeconfig.map(|k| expand(&k)).unwrap_or_else(|| config_dir().join("kubeconfig")),
-                    context: raw.context.filter(|c| !c.is_empty()),
-                    namespace: raw.namespace.filter(|n| !n.is_empty()).unwrap_or_else(|| "offload".into()),
-                }
+                ("kubernetes", BackendConfig::kubernetes(registry, raw.kubeconfig, raw.context, raw.namespace))
             }
-            Some("modal") => {
-                let modal = raw.modal.unwrap_or_default();
-                BackendConfig::Modal {
-                    app: modal.app.filter(|a| !a.is_empty()).unwrap_or_else(|| "offload".into()),
-                    environment: modal.environment.filter(|e| !e.is_empty()),
-                }
-            }
+            Some("modal") => ("modal", BackendConfig::modal(raw.modal.unwrap_or_default())),
             Some(other) => bail!("~/.config/offload/config.toml: unknown backend {other} (kubernetes or modal)"),
         };
-        let ssh_macos = raw.ssh.and_then(|s| s.macos).map(SshConfig::resolve).transpose()?;
-        Ok(User { backend, placement: raw.placement.unwrap_or_default(), ssh_macos })
+        let linux = Box::new(Destination {
+            name: name.into(),
+            backend,
+            placement: raw.placement.unwrap_or_default(),
+            allow_repos: None,
+            limits: None,
+        });
+        let macos = raw
+            .ssh
+            .and_then(|s| s.macos)
+            .map(|raw| {
+                let config = SshConfig::resolve(raw, "~/.config/offload/config.toml: ssh.macos")?;
+                Ok::<_, anyhow::Error>(Box::new(Destination {
+                    name: "ssh.macos".into(),
+                    backend: BackendConfig::Ssh { config, os: Os::Macos, arch: None },
+                    placement: PlacementSettings::default(),
+                    allow_repos: None,
+                    limits: None,
+                }))
+            })
+            .transpose()?;
+        Ok(Self::Legacy { linux, macos })
+    }
+}
+
+impl Destination {
+    fn from_raw(name: &str, raw: RawDestination) -> Result<Self> {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            bail!("destination names use only ASCII letters, digits, hyphens and underscores");
+        }
+        let (backend, placement) = match (raw.kubernetes, raw.modal, raw.ssh) {
+            (Some(k), None, None) => {
+                if k.registry.is_empty() {
+                    bail!("kubernetes.registry is required");
+                }
+                let backend = BackendConfig::kubernetes(k.registry, k.kubeconfig, k.context, k.namespace);
+                if matches!(&backend, BackendConfig::Kubernetes { kubeconfig, .. } if !kubeconfig.is_absolute()) {
+                    bail!("kubernetes.kubeconfig must be an absolute path");
+                }
+                (backend, k.placement)
+            }
+            (None, Some(m), None) => (BackendConfig::modal(m), PlacementSettings::default()),
+            (None, None, Some(s)) => {
+                let arch = normalize_arch(&s.arch)
+                    .with_context(|| format!("unknown ssh.arch {:?} (amd64 or arm64)", s.arch))?;
+                let config = SshConfig::resolve(
+                    RawSshHost { host: Some(s.host), dir: s.dir, env: s.env, wrapper: s.wrapper },
+                    "ssh",
+                )?;
+                (BackendConfig::Ssh { config, os: s.os, arch: Some(arch) }, PlacementSettings::default())
+            }
+            _ => bail!("configure exactly one of kubernetes, modal or ssh"),
+        };
+        let allow_repos: Vec<_> = raw.allow_repos.iter().map(|p| expand(p)).collect();
+        if allow_repos.iter().any(|p| !p.is_absolute()) {
+            bail!("allow_repos entries must be absolute Git common directory paths");
+        }
+        if let Some(limits) = raw.limits {
+            limits.validate(&backend)?;
+        }
+        Ok(Self { name: name.into(), backend, placement, allow_repos: Some(allow_repos), limits: raw.limits })
+    }
+
+    pub fn is_named(&self) -> bool {
+        self.allow_repos.is_some()
+    }
+
+    pub fn os(&self) -> Os {
+        match self.backend {
+            BackendConfig::Ssh { os, .. } => os,
+            _ => Os::Linux,
+        }
+    }
+
+    pub fn authorize(&self, common: Option<&Path>) -> Result<()> {
+        if let Some(allowed) = &self.allow_repos {
+            let common = common.context("missing Git common directory")?;
+            if !allowed.iter().any(|p| p.canonicalize().is_ok_and(|p| p == common)) {
+                bail!("Git common directory {} is not allowed for destination {:?}", common.display(), self.name);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_limits(&self, resources: &Resources) -> Result<()> {
+        if let Some(limits) = self.limits {
+            limits.check(resources, &self.backend).with_context(|| format!("destination {:?}", self.name))?;
+        }
+        Ok(())
+    }
+
+    pub fn constrain(&self, repo: &mut Repo) -> Result<()> {
+        if !self.is_named() {
+            return Ok(());
+        }
+        let fixed_arch = match &self.backend {
+            BackendConfig::Kubernetes { .. } => {
+                let labels = &mut repo.placement.node_selector;
+                let os = labels.entry("kubernetes.io/os".into()).or_insert_with(|| "linux".into());
+                if os != "linux" {
+                    bail!("destination {:?} requires Linux nodes", self.name);
+                }
+                match labels.get("kubernetes.io/arch") {
+                    Some(value) => match value.as_str() {
+                        "amd64" => Some("amd64"),
+                        "arm64" => Some("arm64"),
+                        _ => bail!("destination {:?} has an unsupported kubernetes.io/arch label", self.name),
+                    },
+                    None => None,
+                }
+            }
+            BackendConfig::Modal { .. } => Some("amd64"),
+            BackendConfig::Ssh { arch, .. } => *arch,
+        };
+        if let Some(arch) = fixed_arch {
+            if !repo.arch.iter().any(|a| a == arch) {
+                bail!("destination {:?} requires {arch}, but the job allows {}", self.name, repo.arch.join(", "));
+            }
+            repo.arch = vec![arch.into()];
+        }
+        Ok(())
     }
 }
 
@@ -350,33 +658,88 @@ impl Repo {
         Ok(())
     }
 
-    /// `os` decides which settings name the image: a macOS job runs on the host as it is and has none.
-    pub fn parse(root: &Path, origin: Option<&str>, user: &User, os: Os) -> Result<Repo> {
+    pub fn parse(root: &Path, origin: Option<&str>, destination: &Destination) -> Result<Repo> {
+        RepoRequest::read(root, origin)?.resolve(destination)
+    }
+}
+
+pub(crate) struct RepoRequest {
+    root: PathBuf,
+    name: String,
+    raw: RawRepo,
+    arch: Vec<String>,
+    resources: Resources,
+}
+
+impl RepoRequest {
+    pub(crate) fn read(root: &Path, origin: Option<&str>) -> Result<Self> {
         let text = match std::fs::read_to_string(root.join("offload.toml")) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("no offload.toml in {}", root.display()),
             Err(e) => bail!("{}: {e}", root.join("offload.toml").display()),
         };
-        let raw: RawRepo = toml::from_str(&text).map_err(|e| anyhow::anyhow!("offload.toml: {e}"))?;
+        let mut raw: RawRepo = toml::from_str(&text).map_err(|e| anyhow::anyhow!("offload.toml: {e}"))?;
         let Some(name) = origin.and_then(repo_name) else {
             bail!("the repository has no origin remote, which names the checkout path");
         };
-        let arch = parse_arch(raw.arch)?;
-        let placement = Placement::resolve(&user.placement, raw.placement.unwrap_or_default());
-        let resources = Resources::resolve(raw.resources.unwrap_or_default())?;
-        let image = match &user.backend {
-            _ if os == Os::Macos => String::new(),
+        let arch = parse_arch(std::mem::take(&mut raw.arch))?;
+        let resources = Resources::resolve(raw.resources.take().unwrap_or_default())?;
+        Ok(Self { root: root.to_path_buf(), name, raw, arch, resources })
+    }
+
+    fn resolve(&self, destination: &Destination) -> Result<Repo> {
+        let raw = &self.raw;
+        let name = &self.name;
+        let repo_placement = if destination.is_named() {
+            PlacementSettings::default()
+        } else {
+            raw.placement.clone().unwrap_or_default()
+        };
+        let placement = Placement::resolve(&destination.placement, repo_placement);
+        let image = match &destination.backend {
+            BackendConfig::Ssh { .. } => String::new(),
             BackendConfig::Kubernetes { registry, .. } => {
-                let Some(image) = raw.image else { bail!("offload.toml has no image") };
-                qualify_image(registry, &image)
+                let image = raw.image.as_deref().context("offload.toml has no image")?;
+                qualify_image(registry, image)
             }
             BackendConfig::Modal { .. } => {
-                let Some(modal) = raw.modal else { bail!("offload.toml has no [modal] image") };
-                modal.image
+                raw.modal.as_ref().context("offload.toml has no [modal] image")?.image.clone()
             }
         };
         let workdir = format!("/home/runner/_work/{name}/{name}");
-        Ok(Repo { root: root.to_path_buf(), workdir, image, arch, placement, resources, name })
+        Ok(Repo {
+            root: self.root.clone(),
+            workdir,
+            image,
+            arch: self.arch.clone(),
+            placement,
+            resources: self.resources.clone(),
+            name: name.clone(),
+        })
+    }
+
+    pub(crate) fn prepare(&self, destination: &Destination, arch: Option<&str>) -> Result<Repo, Rejected> {
+        let mut repo = self.resolve(destination).map_err(Rejected::Backend)?;
+        if let Some(arch) = arch {
+            repo.select_arch(arch).map_err(Rejected::Platform)?;
+        }
+        destination.constrain(&mut repo).map_err(Rejected::Platform)?;
+        destination.check_limits(&repo.resources).map_err(Rejected::Limits)?;
+        Ok(repo)
+    }
+}
+
+pub(crate) enum Rejected {
+    Backend(anyhow::Error),
+    Platform(anyhow::Error),
+    Limits(anyhow::Error),
+}
+
+impl From<Rejected> for anyhow::Error {
+    fn from(rejected: Rejected) -> Self {
+        match rejected {
+            Rejected::Backend(e) | Rejected::Platform(e) | Rejected::Limits(e) => e,
+        }
     }
 }
 
@@ -413,7 +776,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("offload-cfg-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("offload.toml"), "image = \"b/w:main\"\narch = [\"amd64\", \"arm64\"]\n").unwrap();
-        let mut repo = Repo::parse(&root, Some("https://h/o/w.git"), &user, Os::Linux).unwrap();
+        let mut repo = Repo::parse(&root, Some("https://h/o/w.git"), user.select(None, None, false).unwrap()).unwrap();
         repo.select_arch("aarch64").unwrap();
         assert_eq!(repo.arch, ["arm64"]);
         let err = repo.select_arch("x86_64").unwrap_err();
@@ -427,7 +790,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("offload-cfg-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("offload.toml"), format!("image = \"b/w:main\"\n{repo}")).unwrap();
-        let parsed = Repo::parse(&root, Some("https://h/o/w.git"), &user, Os::Linux);
+        let parsed = Repo::parse(&root, Some("https://h/o/w.git"), user.select(None, None, false)?);
         let _ = std::fs::remove_dir_all(&root);
         parsed
     }
@@ -487,10 +850,11 @@ mod tests {
     #[test]
     fn the_modal_backend_defaults_its_app() {
         let raw = RawUser { backend: Some("modal".into()), ..RawUser::default() };
-        match User::from_raw(raw).unwrap().backend {
+        let user = User::from_raw(raw).unwrap();
+        match &user.select(None, None, false).unwrap().backend {
             BackendConfig::Modal { app, environment } => {
                 assert_eq!(app, "offload");
-                assert_eq!(environment, None);
+                assert_eq!(*environment, None);
             }
             other => panic!("{other:?}"),
         }
@@ -498,7 +862,11 @@ mod tests {
 
     fn ssh_macos(text: &str) -> Result<Option<SshConfig>> {
         let raw = toml::from_str(&format!("registry = \"reg.x\"\n{text}")).unwrap();
-        Ok(User::from_raw(raw)?.ssh_macos)
+        let User::Legacy { macos, .. } = User::from_raw(raw)? else { unreachable!() };
+        Ok(macos.map(|d| match d.backend {
+            BackendConfig::Ssh { config, .. } => config,
+            _ => unreachable!(),
+        }))
     }
 
     #[test]

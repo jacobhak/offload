@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A stand-in for ssh in offload's tests ($OFFLOAD_SSH). The "Mac" is this machine with HOME set to
+# A stand-in for ssh in offload's tests ($OFFLOAD_SSH). The remote host is this machine with HOME set to
 # $FAKE_SSH_DIR/home; the remote command string runs under `sh -c`, as sshd runs it under the login shell.
 #
 # State, all under $FAKE_SSH_DIR: calls (one line per call: the host), home (the remote $HOME), running (touched when
@@ -19,6 +19,9 @@ if [ -n "${FAKE_SSH_DOWN:-}" ]; then
   echo "ssh: connect to host $host port 22: Connection refused" >&2
   exit 255
 fi
+case $remote in
+  *'uname -sm'*) printf '%s\n' "${FAKE_SSH_PLATFORM:?set the fake host platform}"; exit 0 ;;
+esac
 # The user's command is the one that runs the checkout's `exec "$@"`.
 case $remote in
   *'exec "$@"'*)

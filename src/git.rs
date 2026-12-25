@@ -1,4 +1,6 @@
 use anyhow::{Context, Result, bail};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
@@ -49,13 +51,27 @@ pub async fn ok(root: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<Out
     Ok(out)
 }
 
+fn output_path(out: &Out) -> &Path {
+    Path::new(OsStr::from_bytes(out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout)))
+}
+
 /// The worktree's root, from the current directory.
 pub async fn toplevel(cwd: &Path) -> Result<PathBuf> {
     let out = run(cwd, &["rev-parse", "--show-toplevel"], &[], None).await?;
     if !out.ok {
         bail!("not inside a git repository");
     }
-    Ok(PathBuf::from(out.text()))
+    Ok(output_path(&out).to_path_buf())
+}
+
+/// The local directory shared by a clone and its linked worktrees.
+pub async fn common_dir(root: &Path) -> Result<PathBuf> {
+    let out = ok(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"], &[]).await?;
+    let path = output_path(&out);
+    if !path.is_absolute() {
+        bail!("git did not report an absolute common directory");
+    }
+    path.canonicalize().with_context(|| format!("cannot resolve Git common directory {}", path.display()))
 }
 
 pub async fn origin(root: &Path) -> Result<Option<String>> {
@@ -63,10 +79,10 @@ pub async fn origin(root: &Path) -> Result<Option<String>> {
     Ok(out.ok.then(|| out.text()))
 }
 
-/// The first-parent history of HEAD, newest first, at most `max` commits; empty when HEAD does not resolve.
-pub async fn first_parents(root: &Path, max: usize) -> Result<Vec<String>> {
+/// The first-parent history of `rev`, newest first, at most `max` commits; empty when `rev` does not resolve.
+pub async fn first_parents(root: &Path, rev: &str, max: usize) -> Result<Vec<String>> {
     let limit = format!("--max-count={max}");
-    let out = run(root, &["rev-list", "--first-parent", &limit, "HEAD"], &[], None).await?;
+    let out = run(root, &["rev-list", "--first-parent", &limit, rev], &[], None).await?;
     Ok(if out.ok { out.text().lines().map(String::from).collect() } else { Vec::new() })
 }
 
@@ -74,6 +90,7 @@ pub async fn first_parents(root: &Path, max: usize) -> Result<Vec<String>> {
 pub struct Snapshot {
     pub id: String,
     pub commit: String,
+    pub(crate) head: Option<String>,
     pub bundle: PathBuf,
     dir: PathBuf,
 }
@@ -103,7 +120,7 @@ pub async fn snapshot(root: &Path) -> Result<Snapshot> {
     let id = new_id();
     let dir = std::env::temp_dir().join(format!("offload-{id}"));
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let mut snap = Snapshot { commit: String::new(), bundle: dir.join("in.bundle"), dir, id };
+    let mut snap = Snapshot { commit: String::new(), head: None, bundle: dir.join("in.bundle"), dir, id };
     // The scratch directory goes away with `snap`, also on an error below.
     let index = snap.dir.join("index");
     let real = ok(root, &["rev-parse", "--git-path", "index"], &[]).await?.text();
@@ -114,11 +131,12 @@ pub async fn snapshot(root: &Path) -> Result<Snapshot> {
     let env = [("GIT_INDEX_FILE", index.as_path())];
     ok(root, &["add", "-A"], &env).await?;
     let tree = ok(root, &["write-tree"], &env).await?.text();
-    let has_head = run(root, &["rev-parse", "-q", "--verify", "HEAD"], &[], None).await?.ok;
+    let head = run(root, &["rev-parse", "-q", "--verify", "HEAD"], &[], None).await?;
+    snap.head = head.ok.then(|| head.text());
     let mut args: Vec<&str> = IDENTITY.to_vec();
     args.extend(["commit-tree", &tree]);
-    if has_head {
-        args.extend(["-p", "HEAD"]);
+    if let Some(head) = &snap.head {
+        args.extend(["-p", head]);
     }
     args.extend(["-m", "offload snapshot"]);
     let commit = ok(root, &args, &[]).await?.text();

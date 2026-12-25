@@ -1,44 +1,156 @@
 use crate::backend::{Backend, Job};
-use crate::config::{Os, Repo, User};
-use crate::git::{self, Applied};
+use crate::config::{Destination, Limits, Os, Repo, RepoRequest, User};
+use crate::git::{self, Applied, Snapshot};
 use crate::job;
+use crate::policy::{Decision, Evaluator, INTERVAL, RouteAction, Sample, Stage, Waits};
+use crate::state::{Completion, Outcome, Phase, Tracker};
 use anyhow::{Context, Result, bail};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Component, Path};
 use std::process::Stdio;
 use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::signal::unix::{SignalKind, signal};
 
 pub struct Ctx {
     pub repo: Repo,
     pub backend: Backend,
+    destination: String,
+    limits: Option<Limits>,
+    observer: Option<Evaluator>,
+    waits: Waits,
+    routed: bool,
 }
 
 impl Ctx {
-    pub async fn load(cwd: &Path, os: Os) -> Result<Ctx> {
-        let user = User::load()?;
-        let root = git::toplevel(cwd).await?;
-        let origin = git::origin(&root).await?;
-        let repo = Repo::parse(&root, origin.as_deref(), &user, os)?;
-        Ok(Ctx { repo, backend: Backend::new(&user, os)? })
+    pub async fn load(
+        cwd: &Path,
+        name: Option<&str>,
+        os: Option<Os>,
+        arch: Option<&str>,
+        warm: bool,
+        track: &Tracker,
+    ) -> Result<Ctx> {
+        Self::pinned(cwd, User::load()?, name, os, arch, warm, track).await
     }
+
+    async fn pinned(
+        cwd: &Path,
+        user: User,
+        name: Option<&str>,
+        os: Option<Os>,
+        arch: Option<&str>,
+        warm: bool,
+        track: &Tracker,
+    ) -> Result<Ctx> {
+        if matches!(user, User::Legacy { .. }) && name.is_none() && os == Some(Os::Macos) && arch.is_some() {
+            bail!("--arch applies to Linux jobs");
+        }
+        let destination = user.select(name, os, warm)?;
+        track.destination(&destination.name);
+        let root = git::toplevel(cwd).await?;
+        let origin = git::origin(&root).await;
+        track.repository(&root, origin.as_ref().ok().and_then(|o| o.as_deref()));
+        let common = if destination.is_named() { Some(git::common_dir(&root).await?) } else { None };
+        destination.authorize(common.as_deref())?;
+        let request = RepoRequest::read(&root, origin?.as_deref())?;
+        let mut ctx = Self::prepare(destination, &request, arch, false)?;
+        let os = destination.os();
+        if let User::Fleet { destinations, policy: Some(policy) } = user
+            && !warm
+            && track.is_recording()
+        {
+            ctx.observer = Some(Evaluator::prepare(policy, &destinations, common.as_deref(), &request, Some(os), arch));
+        }
+        Ok(ctx)
+    }
+
+    fn prepare(destination: &Destination, request: &RepoRequest, arch: Option<&str>, routed: bool) -> Result<Self> {
+        Ok(Self {
+            repo: request.prepare(destination, arch)?,
+            backend: Backend::new(destination)?,
+            destination: destination.name.clone(),
+            limits: destination.limits,
+            observer: None,
+            waits: Waits::default(),
+            routed,
+        })
+    }
+
+    pub(crate) fn job_name(&self, snapshot_id: &str) -> String {
+        if self.routed || self.limits.is_some() {
+            job::job_name(&self.repo.name, &uuid::Uuid::new_v4().simple().to_string())
+        } else {
+            job::job_name(&self.repo.name, snapshot_id)
+        }
+    }
+
+    pub(crate) async fn start(&self, job: &Job<'_>, live: &Mutex<Live>, track: &Tracker) -> Result<String> {
+        self.backend.preflight().await?;
+        if self.limits.is_some() {
+            track.set_job(job.name)?;
+        }
+        live.lock().unwrap().job = Some(RemoteJob { name: job.name.into(), created: None });
+        let created = self.backend.create(job).await?;
+        if let Some(remote) = &mut live.lock().unwrap().job {
+            remote.created = Some(created.clone());
+        }
+        let ready = self
+            .backend
+            .ready(created, |pending| {
+                self.waits.set_wait(pending.then_some(Stage::KubernetesPending));
+            })
+            .await;
+        self.waits.set_wait(None);
+        ready
+    }
+
+    async fn admit(&self, track: &Tracker) -> Result<()> {
+        if let Some(limits) = self.limits {
+            let result = track
+                .admit(&self.destination, limits.max_concurrent, || self.waits.set_wait(Some(Stage::LocalQueue)))
+                .await;
+            self.waits.set_wait(None);
+            result?;
+        }
+        Ok(())
+    }
+
+    async fn with_deadline<T: From<Completion>>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        if self.limits.is_none() {
+            return work.await;
+        }
+        let seconds = self.repo.resources.timeout;
+        match tokio::time::timeout(Duration::from_secs(seconds), work).await {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!("offload: runtime deadline exceeded ({seconds}s after admission)");
+                Ok(Completion { outcome: Outcome::TimedOut, code: 124 }.into())
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RemoteJob {
+    name: String,
+    created: Option<String>,
 }
 
 /// What a cancel has to undo: the job and the snapshot ref of the attempt in flight.
 #[derive(Default)]
 pub(crate) struct Live {
-    pub job: Option<String>,
+    job: Option<RemoteJob>,
     pub snapshot: Option<String>,
     pub kept: bool,
 }
 
 enum Attempt {
-    Done(i32),
+    Done(Completion),
     Preempted,
 }
-
-const CANCELLED: i32 = 130;
 
 /// Writes the bundle from stdin, checks it out at the checkout path and installs the pinned toolchain.
 fn receive_script(id: &str) -> String {
@@ -107,105 +219,338 @@ fn fetch_script(paths: &[String]) -> String {
 
 /// Runs `command` in a Job and returns its exit status; SIGINT, SIGTERM and SIGHUP cancel it. When the command
 /// succeeds, the files and directories in `fetch` (relative to the worktree, ignored ones included) are copied back.
-pub async fn run(ctx: &Ctx, command: Vec<String>, fetch: Vec<String>) -> Result<i32> {
-    let fetch = check_fetch(&fetch)?;
+pub async fn run(
+    cwd: &Path,
+    destination: Option<&str>,
+    os: Option<Os>,
+    arch: Option<&str>,
+    command: Vec<String>,
+    fetch: Vec<String>,
+    track: &Tracker,
+) -> Result<Completion> {
+    let user = User::load()?;
     let live = Mutex::new(Live::default());
-    cancellable(ctx, &live, flow(ctx, &command, &fetch, &live)).await
-}
-
-/// Drives `work` until a signal cancels it, then undoes what `live` records.
-pub(crate) async fn cancellable(ctx: &Ctx, live: &Mutex<Live>, work: impl Future<Output = Result<i32>>) -> Result<i32> {
-    let mut int = signal(SignalKind::interrupt())?;
-    let mut term = signal(SignalKind::terminate())?;
-    let mut hup = signal(SignalKind::hangup())?;
-    let outcome = tokio::select! {
-        r = work => Some(r),
-        _ = int.recv() => None,
-        _ = term.recv() => None,
-        _ = hup.recv() => None,
-    };
-    cleanup(ctx, live).await;
-    match outcome {
-        Some(result) => result,
-        None => {
-            eprintln!("offload: cancelled");
-            Ok(CANCELLED)
+    let fetch = check_fetch(&fetch)?;
+    let work = RunWork { command: &command, fetch: &fetch, live: &live, track };
+    match user {
+        User::Fleet { destinations, policy: Some(policy) } if destination.is_none() && policy.automatic => {
+            let root = git::toplevel(cwd).await?;
+            let origin = git::origin(&root).await;
+            track.repository(&root, origin.as_ref().ok().and_then(|o| o.as_deref()));
+            let common = git::common_dir(&root).await?;
+            let request = RepoRequest::read(&root, origin?.as_deref())?;
+            let evaluator = Evaluator::prepare(policy, &destinations, Some(&common), &request, os, arch);
+            let route = Route { destinations, evaluator, common: &common, request: &request, arch };
+            let mut active = None;
+            let result = until_signal(route.run(&root, &work, &mut active)).await;
+            finalize(&root, active.as_ref(), &live, track, result).await
+        }
+        user => {
+            let ctx = Ctx::pinned(cwd, user, destination, os, arch, false, track).await?;
+            let flow = async {
+                let snap = work.snapshot(&ctx.repo.root).await?;
+                let started = work.start(&ctx, &snap, false).await?;
+                work.finish(&ctx, &snap, started).await
+            };
+            cancellable(&ctx, &live, track, flow).await
         }
     }
 }
 
-pub(crate) async fn cleanup(ctx: &Ctx, live: &Mutex<Live>) {
-    let (job, snapshot, kept) = {
-        let mut l = live.lock().unwrap();
-        (l.job.take(), l.snapshot.take(), std::mem::take(&mut l.kept))
-    };
-    if let Some(job) = job {
-        ctx.backend.stop(&job).await;
+/// Drives `work` until a signal cancels it, then undoes what `live` records.
+pub(crate) async fn cancellable(
+    ctx: &Ctx,
+    live: &Mutex<Live>,
+    track: &Tracker,
+    work: impl Future<Output = Result<Completion>>,
+) -> Result<Completion> {
+    let result = until_signal(async {
+        let admitted_work = async {
+            if let Some(observer) = &ctx.observer {
+                let result = observer.evaluate(track, Some(&ctx.destination), Stage::Run, Duration::ZERO, None).await;
+                track.recommendation(
+                    &Sample { stage: Stage::Run, elapsed: Duration::ZERO, at: SystemTime::now(), result },
+                    None,
+                );
+            }
+            ctx.admit(track).await?;
+            ctx.with_deadline(work).await
+        };
+        let observe_waits = async {
+            if let Some(observer) = &ctx.observer {
+                ctx.waits.watch(observer, &ctx.destination, track, None).await;
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            biased;
+            result = admitted_work => result,
+            () = observe_waits => unreachable!(),
+        }
+    })
+    .await;
+    finalize(&ctx.repo.root, Some(ctx), live, track, result).await
+}
+
+async fn until_signal(work: impl Future<Output = Result<Completion>>) -> Result<Completion> {
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    tokio::select! {
+        biased;
+        _ = int.recv() => {},
+        _ = term.recv() => {},
+        _ = hup.recv() => {},
+        result = work => return result,
     }
+    eprintln!("offload: cancelled");
+    Ok(Completion { outcome: Outcome::Cancelled, code: 130 })
+}
+
+async fn finalize(
+    root: &Path,
+    ctx: Option<&Ctx>,
+    live: &Mutex<Live>,
+    track: &Tracker,
+    result: Result<Completion>,
+) -> Result<Completion> {
+    track.phase(Phase::Cleanup);
+    let stopped = match ctx {
+        Some(ctx) => stop_job(ctx, live, track).await,
+        None => Ok(()),
+    };
+    let (snapshot, kept) = {
+        let mut l = live.lock().unwrap();
+        (l.snapshot.take(), std::mem::take(&mut l.kept))
+    };
     if let (Some(id), false) = (snapshot, kept) {
-        git::delete_ref(&ctx.repo.root, &format!("refs/offload/snapshot/{id}")).await;
+        git::delete_ref(root, &format!("refs/offload/snapshot/{id}")).await;
+    }
+    if let Err(e) = stopped {
+        if result.as_ref().is_ok_and(|completion| completion.code == 0) {
+            return Err(e);
+        }
+        eprintln!("offload: {e:#}");
+    }
+    result
+}
+
+async fn stop_job(ctx: &Ctx, live: &Mutex<Live>, track: &Tracker) -> Result<()> {
+    let job = live.lock().unwrap().job.clone();
+    let Some(job) = job else { return Ok(()) };
+    let result = async {
+        if ctx.limits.is_none() && !(ctx.routed && matches!(ctx.backend, Backend::Kube(_))) {
+            ctx.backend.stop(&job.name).await;
+            return Ok(());
+        }
+        let created = job.created.as_deref().context("remote creation was not acknowledged")?;
+        tokio::time::timeout(Duration::from_secs(30), ctx.backend.stop_confirmed(&job.name, created))
+            .await
+            .context("remote cleanup timed out")??;
+        if ctx.limits.is_some() {
+            track.clear_job(&job.name)?;
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    live.lock().unwrap().job = None;
+    result.with_context(|| {
+        if ctx.limits.is_some() {
+            format!("slot retained for {}; see offload fleet", job.name)
+        } else {
+            format!("cleanup not confirmed for {}", job.name)
+        }
+    })
+}
+
+struct Route<'a> {
+    destinations: BTreeMap<String, Destination>,
+    evaluator: Evaluator,
+    common: &'a Path,
+    request: &'a RepoRequest,
+    arch: Option<&'a str>,
+}
+
+impl Route<'_> {
+    async fn select(&self, track: &Tracker) -> Result<String> {
+        let mut since = None::<Instant>;
+        loop {
+            let elapsed = since.map_or(Duration::ZERO, |since| since.elapsed());
+            let result = self.evaluator.evaluate(track, None, Stage::Run, elapsed, None).await;
+            let sample = Sample { stage: Stage::Run, elapsed, at: SystemTime::now(), result };
+            if let Some(name) = &sample.result.destination {
+                track.route(&sample, RouteAction::Selected, None)?;
+                return Ok(name.clone());
+            }
+            if sample.result.decision != Decision::WaitRequested {
+                track.route(&sample, RouteAction::NoSelection, None)?;
+                bail!("automatic routing did not select a destination ({:?})", sample.result.decision);
+            }
+            track.route(&sample, RouteAction::KeepWaiting, None)?;
+            if since.is_none() {
+                since = Some(Instant::now());
+                track.phase(Phase::PolicyWait);
+                eprintln!("offload: waiting for routing policy to select a destination");
+            }
+            tokio::time::sleep(INTERVAL).await;
+        }
+    }
+
+    async fn run(&self, root: &Path, work: &RunWork<'_>, active: &mut Option<Ctx>) -> Result<Completion> {
+        let track = work.track;
+        let mut tried = BTreeSet::new();
+        let mut name = self.select(track).await?;
+        let snap = work.snapshot(root).await?;
+        loop {
+            let destination = &self.destinations[&name];
+            destination.authorize(Some(self.common))?;
+            *active = Some(Ctx::prepare(destination, self.request, self.arch, true)?);
+            let ctx = active.as_ref().unwrap();
+            tried.insert(name.clone());
+            let reconsider = || ctx.waits.watch(&self.evaluator, &name, track, Some(&tried));
+            let step = tokio::select! {
+                biased;
+                admitted = ctx.admit(track) => {
+                    admitted?;
+                    ctx.with_deadline(async {
+                        let started = tokio::select! {
+                            biased;
+                            started = work.start(ctx, &snap, false) => started?,
+                            switch = reconsider() => return Ok(RouteStep::Switch(switch)),
+                        };
+                        work.finish(ctx, &snap, started).await.map(RouteStep::Done)
+                    }).await?
+                },
+                switch = reconsider() => RouteStep::Switch(switch),
+            };
+            let sample = match step {
+                RouteStep::Switch(sample) => sample,
+                RouteStep::Done(completion) => return Ok(completion),
+            };
+            track.route(&sample, RouteAction::SwitchRequested, Some(&name))?;
+            track.phase(Phase::RouteCleanup);
+            if let Err(error) = stop_job(ctx, work.live, track).await {
+                track.recommendation(&sample, Some((RouteAction::WithdrawalUnconfirmed, Some(&name))));
+                return Err(error).context("cannot withdraw the pending job; not switching destinations");
+            }
+            if ctx.limits.is_some() {
+                track.release()?;
+            }
+            track.route(&sample, RouteAction::Switched, Some(&name))?;
+            name = sample.result.destination.unwrap();
+        }
     }
 }
 
-async fn flow(ctx: &Ctx, command: &[String], fetch: &[String], live: &Mutex<Live>) -> Result<i32> {
-    match attempt(ctx, command, fetch, live, true).await? {
-        Attempt::Done(code) => Ok(code),
-        Attempt::Preempted => {
-            eprintln!("offload: preempted; running again");
-            cleanup(ctx, live).await;
-            match attempt(ctx, command, fetch, live, false).await? {
-                Attempt::Done(code) => Ok(code),
-                Attempt::Preempted => unreachable!("a second attempt does not report preemption"),
+enum RouteStep {
+    Done(Completion),
+    Switch(Sample),
+}
+
+impl From<Completion> for RouteStep {
+    fn from(completion: Completion) -> Self {
+        Self::Done(completion)
+    }
+}
+
+struct RunWork<'a> {
+    command: &'a [String],
+    fetch: &'a [String],
+    live: &'a Mutex<Live>,
+    track: &'a Tracker,
+}
+
+struct Started {
+    name: String,
+    target: String,
+}
+
+impl RunWork<'_> {
+    async fn snapshot(&self, root: &Path) -> Result<Snapshot> {
+        self.track.phase(Phase::Snapshot);
+        let snap = git::snapshot(root).await.context("cannot snapshot the worktree")?;
+        self.live.lock().unwrap().snapshot = Some(snap.id.clone());
+        Ok(snap)
+    }
+
+    async fn start(&self, ctx: &Ctx, snap: &Snapshot, retry: bool) -> Result<Started> {
+        let repo = &ctx.repo;
+        let name = if retry {
+            job::job_name(&repo.name, &uuid::Uuid::new_v4().simple().to_string())
+        } else {
+            ctx.job_name(&snap.id)
+        };
+        self.track.phase(Phase::BaseLookup);
+        let base = match snap.head.as_deref() {
+            Some(head) => ctx.backend.find_base(&repo.root, head, &repo.name, &repo.image).await,
+            None => None,
+        };
+        let job = Job {
+            name: &name,
+            run_id: &snap.id,
+            image: &repo.image,
+            workdir: &repo.workdir,
+            arch: &repo.arch,
+            placement: &repo.placement,
+            resources: &repo.resources,
+            base: base.as_ref().map(|b| b.1.as_str()),
+        };
+        self.track.phase(Phase::Start);
+        let target = ctx.start(&job, self.live, self.track).await?;
+        Ok(Started { name, target })
+    }
+
+    async fn finish(&self, ctx: &Ctx, snap: &Snapshot, started: Started) -> Result<Completion> {
+        match attempt(self, ctx, snap, started, true).await? {
+            Attempt::Done(completion) => Ok(completion),
+            Attempt::Preempted => {
+                self.track.phase(Phase::RetryCleanup);
+                stop_job(ctx, self.live, self.track).await?;
+                eprintln!("offload: preempted; running again");
+                let started = self.start(ctx, snap, true).await?;
+                match attempt(self, ctx, snap, started, false).await? {
+                    Attempt::Done(completion) => Ok(completion),
+                    Attempt::Preempted => unreachable!("a second attempt does not report preemption"),
+                }
             }
         }
     }
 }
 
-async fn attempt(
-    ctx: &Ctx,
-    command: &[String],
-    fetch: &[String],
-    live: &Mutex<Live>,
-    may_retry: bool,
-) -> Result<Attempt> {
+async fn attempt(work: &RunWork<'_>, ctx: &Ctx, snap: &Snapshot, started: Started, may_retry: bool) -> Result<Attempt> {
+    let RunWork { command, fetch, live, track } = work;
+    let Started { name, target: pod } = started;
     let repo = &ctx.repo;
-    let snap = git::snapshot(&repo.root).await.context("cannot snapshot the worktree")?;
-    live.lock().unwrap().snapshot = Some(snap.id.clone());
-    let name = job::job_name(&repo.name, &snap.id);
-    live.lock().unwrap().job = Some(name.clone());
-    let base = ctx.backend.find_base(&repo.root, &repo.name, &repo.image).await;
-    let job = Job {
-        name: &name,
-        run_id: &snap.id,
-        image: &repo.image,
-        workdir: &repo.workdir,
-        arch: &repo.arch,
-        placement: &repo.placement,
-        resources: &repo.resources,
-        base: base.as_ref().map(|b| b.1.as_str()),
-    };
-    let pod = ctx.backend.start(&job).await?;
-    receive(&ctx.backend, &pod, &snap).await?;
+    track.phase(Phase::Upload);
+    receive(&ctx.backend, &pod, snap).await?;
 
-    let (mut code, last) = stream(&ctx.backend, &pod, command).await?;
-    if code != 0 {
+    track.phase(Phase::Command);
+    let (code, last) = stream(&ctx.backend, &pod, command).await?;
+    let outcome = if code == 0 {
+        Outcome::Succeeded
+    } else {
         if may_retry && ctx.backend.preempted(&name).await {
             return Ok(Attempt::Preempted);
         }
         if ctx.backend.connection_lost(code, &last) {
             eprintln!("offload: connection to the job lost; run the command again");
-            return Ok(Attempt::Done(code));
+            return Ok(Attempt::Done(Completion { outcome: Outcome::ConnectionLost, code }));
         }
         if code == 137 && oom_killed(&ctx.backend, &pod).await {
             eprintln!("offload: killed: out of memory (limit {})", repo.resources.memory);
+            Outcome::OutOfMemory
+        } else {
+            Outcome::CommandFailed
         }
-    }
+    };
+    let mut completion = Completion { outcome, code };
 
+    track.phase(Phase::Results);
     let result = snap.dir().join("result.bundle");
     match fetch_result(&ctx.backend, &pod, &result).await {
         Ok(()) => {
             if std::fs::metadata(&result).map(|m| m.len() > 0).unwrap_or(false) {
-                match git::apply_result(&repo.root, &snap, &result).await {
+                match git::apply_result(&repo.root, snap, &result).await {
                     Ok(Applied::Clean) => {}
                     Ok(Applied::Kept(paths)) => {
                         eprintln!("{}", git::kept_message(&snap.id, &paths));
@@ -213,24 +558,28 @@ async fn attempt(
                     }
                     Err(e) => {
                         eprintln!("offload: could not apply the result: {e:#}");
-                        code = if code == 0 { 1 } else { code };
+                        if code == 0 {
+                            completion = Completion { outcome: Outcome::Error, code: 1 };
+                        }
                     }
                 }
             }
         }
         Err(e) => {
             eprintln!("offload: could not fetch the result: {e:#}");
-            code = if code == 0 { 1 } else { code };
+            if code == 0 {
+                completion = Completion { outcome: Outcome::Error, code: 1 };
+            }
         }
     }
-    if code == 0
+    if completion.code == 0
         && !fetch.is_empty()
         && let Err(e) = fetch_paths(&ctx.backend, &pod, &repo.root, &snap.dir().join("fetch.tar"), fetch).await
     {
         eprintln!("offload: could not fetch {}: {e:#}", fetch.join(", "));
-        code = 1;
+        completion = Completion { outcome: Outcome::Error, code: 1 };
     }
-    Ok(Attempt::Done(code))
+    Ok(Attempt::Done(completion))
 }
 
 /// Copies `paths` out of the job's checkout into `root`, replacing what is there. `scratch` holds the archive meanwhile.

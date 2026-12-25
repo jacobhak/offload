@@ -1,9 +1,10 @@
-use crate::config::{BackendConfig, Os, Placement, Resources, User};
+use crate::config::{BackendConfig, Destination, Os, Placement, Resources, normalize_arch};
 use crate::kube::Kube;
 use crate::modal::Modal;
 use crate::ssh::Ssh;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::path::Path;
+use std::process::Stdio;
 use tokio::process::Command;
 
 /// What a backend needs to start a job.
@@ -26,27 +27,69 @@ pub enum Backend {
     Ssh(Ssh),
 }
 
+pub(crate) async fn check_platform(mut cmd: Command, os: Os, arch: &str) -> Result<()> {
+    let want_os = match os {
+        Os::Linux => "Linux",
+        Os::Macos => "Darwin",
+    };
+    let out = cmd.stdin(Stdio::null()).output().await?;
+    if !out.status.success() {
+        bail!("cannot check remote platform: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let platform = String::from_utf8_lossy(&out.stdout);
+    let mut fields = platform.split_whitespace();
+    if fields.next() != Some(want_os) || fields.next().and_then(normalize_arch) != Some(arch) || fields.next().is_some()
+    {
+        bail!("remote platform is {:?}, expected {want_os} {arch}", platform.trim());
+    }
+    Ok(())
+}
+
 impl Backend {
-    /// The backend for jobs on `os`: the configured one for Linux, the `[ssh.macos]` host for macOS.
-    pub fn new(user: &User, os: Os) -> Result<Backend> {
-        if os == Os::Macos {
-            let Some(ssh) = &user.ssh_macos else { anyhow::bail!("~/.config/offload/config.toml has no [ssh.macos]") };
-            return Ok(Backend::Ssh(Ssh::new(ssh)));
-        }
-        Ok(match &user.backend {
+    pub fn new(destination: &Destination) -> Result<Backend> {
+        Ok(match &destination.backend {
             BackendConfig::Kubernetes { kubeconfig, context, namespace, .. } => {
                 Backend::Kube(Kube::new(kubeconfig, context.as_deref(), namespace))
             }
-            BackendConfig::Modal { app, environment } => Backend::Modal(Modal::new(app, environment.as_deref())?),
+            BackendConfig::Modal { app, environment } => Backend::Modal(Modal::new(
+                app,
+                environment.as_deref(),
+                destination.is_named().then_some(destination.name.as_str()),
+            )?),
+            BackendConfig::Ssh { config, os, arch } => {
+                Backend::Ssh(Ssh::new(config, *os, *arch, destination.limits.is_some()))
+            }
         })
     }
 
-    /// Creates the job and waits until it can run commands; returns what `exec` addresses (pod name / sandbox id).
-    pub async fn start(&self, job: &Job<'_>) -> Result<String> {
+    pub async fn preflight(&self) -> Result<()> {
         match self {
-            Backend::Kube(k) => k.start(job).await,
-            Backend::Modal(m) => m.start(job).await,
-            Backend::Ssh(s) => s.start(job).await,
+            Backend::Ssh(s) => s.check_platform().await,
+            _ => Ok(()),
+        }
+    }
+
+    /// Starts creation and returns the acknowledged resource's identity, before checking readiness.
+    pub async fn create(&self, job: &Job<'_>) -> Result<String> {
+        match self {
+            Backend::Kube(k) => {
+                k.create(&crate::job::spec(job)).await?;
+                Ok(job.name.into())
+            }
+            Backend::Modal(m) => m.create(job).await,
+            Backend::Ssh(s) => s.create(job).await,
+        }
+    }
+
+    /// Returns what `exec` addresses (pod name, sandbox id, or SSH directory).
+    pub async fn ready(&self, created: String, on_pending: impl Fn(bool)) -> Result<String> {
+        match self {
+            Backend::Kube(k) => k.wait_running(&created, on_pending).await,
+            Backend::Modal(m) => {
+                m.check_platform(&created).await?;
+                Ok(created)
+            }
+            Backend::Ssh(_) => Ok(created),
         }
     }
 
@@ -58,7 +101,7 @@ impl Backend {
         }
     }
 
-    /// What the user's command is run through: `[ssh.macos] wrapper`, and nothing elsewhere.
+    /// What the user's command is run through: the SSH wrapper, and nothing elsewhere.
     pub fn wrapper(&self) -> &[String] {
         match self {
             Backend::Ssh(s) => s.wrapper(),
@@ -75,6 +118,14 @@ impl Backend {
         }
     }
 
+    pub async fn stop_confirmed(&self, name: &str, created: &str) -> Result<()> {
+        match self {
+            Backend::Kube(k) => k.stop_confirmed(name).await,
+            Backend::Modal(m) => m.stop_confirmed(created).await,
+            Backend::Ssh(s) => s.stop_confirmed(name).await,
+        }
+    }
+
     /// The job lost its machine to a higher-priority workload. CPU sandboxes on Modal are not preempted.
     pub async fn preempted(&self, name: &str) -> bool {
         match self {
@@ -83,11 +134,11 @@ impl Backend {
         }
     }
 
-    /// The newest base on HEAD's first-parent history: `(commit, image id)`. Kubernetes has none.
-    pub async fn find_base(&self, root: &Path, repo: &str, image: &str) -> Option<(String, String)> {
+    /// The newest base on `rev`'s first-parent history: `(commit, image id)`. Kubernetes has none.
+    pub async fn find_base(&self, root: &Path, rev: &str, repo: &str, image: &str) -> Option<(String, String)> {
         match self {
             Backend::Kube(_) | Backend::Ssh(_) => None,
-            Backend::Modal(m) => m.find_base(root, repo, image).await,
+            Backend::Modal(m) => m.find_base(root, rev, repo, image).await,
         }
     }
 

@@ -1,10 +1,11 @@
 use clap::{Parser, Subcommand};
 use offload::config::Os;
 use offload::run::{self, Ctx};
+use offload::state::{self, Completion, Kind, Outcome, Report, Tracker};
 use offload::warm;
 
 #[derive(Parser)]
-#[command(version, about = "Runs build and test commands in short-lived jobs on Kubernetes or Modal")]
+#[command(version, about = "Runs build and test commands on remote workers")]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -14,12 +15,15 @@ struct Cli {
 enum Cmd {
     /// Run a command on a build node with the current worktree, then bring its file changes back
     Run {
-        /// Only run on nodes of this architecture (amd64 or arm64), which offload.toml must list
+        /// Only run on this architecture (amd64 or arm64), which offload.toml must list
         #[arg(long, value_name = "ARCH")]
         arch: Option<String>,
-        /// Where the job runs: a Linux build node (the configured backend) or the macOS host in `[ssh.macos]`
-        #[arg(long, value_enum, default_value = "linux")]
-        os: Os,
+        /// Require an OS (legacy configuration defaults to Linux)
+        #[arg(long, value_enum)]
+        os: Option<Os>,
+        /// Select a named destination from the user configuration
+        #[arg(long, value_name = "NAME")]
+        destination: Option<String>,
         /// After the command succeeds, copy this file or directory of the worktree back, ignored files included
         #[arg(long, value_name = "PATH")]
         fetch: Vec<String>,
@@ -28,38 +32,65 @@ enum Cmd {
     },
     /// Build a commit of main and keep the result as a base for later jobs (Modal)
     Warm {
+        /// Select a named Modal destination from the user configuration
+        #[arg(long, value_name = "NAME")]
+        destination: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
+    /// List active local runs and their phases (JSON)
+    Ps,
+    /// List completed local runs and their phase timings (JSON)
+    History,
+    /// Summarize local activity by destination (JSON)
+    Fleet,
+    /// Summarize local run counts and durations by destination and kind (JSON)
+    Usage,
+    /// Show which destination was used and any policy observations for a local run (JSON)
+    Explain { id: String },
+    /// Release a retained slot only after independently verifying all remote work stopped
+    Recover {
+        /// The unconfirmed run_id shown by offload fleet
+        run_id: String,
+        /// Attest that the original remote job is stopped and no in-flight request can create it
+        #[arg(long, required = true)]
+        confirm_stopped: bool,
+    },
+}
+
+async fn execute(cmd: Cmd) -> anyhow::Result<i32> {
+    let (kind, command) = match &cmd {
+        Cmd::Run { command, .. } => (Kind::Run, command),
+        Cmd::Warm { command, .. } => (Kind::Warm, command),
+        Cmd::Ps => return Report::Ps.print().map(|()| 0),
+        Cmd::History => return Report::History.print().map(|()| 0),
+        Cmd::Fleet => return Report::Fleet.print().map(|()| 0),
+        Cmd::Usage => return Report::Usage.print().map(|()| 0),
+        Cmd::Explain { id } => return Report::Explain(id.clone()).print().map(|()| 0),
+        Cmd::Recover { run_id, .. } => return state::recover_confirmed_stopped(run_id).map(|()| 0),
+    };
+    let track = Tracker::start(kind, &command[0]);
+    let result = async {
+        let cwd = std::env::current_dir()?;
+        match cmd {
+            Cmd::Run { destination, os, arch, fetch, command } => {
+                run::run(&cwd, destination.as_deref(), os, arch.as_deref(), command, fetch, &track).await
+            }
+            Cmd::Warm { destination, command } => {
+                let ctx = Ctx::load(&cwd, destination.as_deref(), None, None, true, &track).await?;
+                warm::warm(&ctx, command, &track).await
+            }
+            _ => unreachable!("reports do not start a run"),
+        }
+    }
+    .await;
+    track.finish(result.as_ref().copied().unwrap_or(Completion { outcome: Outcome::Error, code: 1 }));
+    result.map(|completion| completion.code)
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let cmd = Cli::parse().command;
-    let result = async {
-        let cwd = std::env::current_dir()?;
-        let os = match &cmd {
-            Cmd::Run { os, arch, .. } => {
-                if *os == Os::Macos && arch.is_some() {
-                    anyhow::bail!("--arch applies to Linux jobs");
-                }
-                *os
-            }
-            Cmd::Warm { .. } => Os::Linux,
-        };
-        let mut ctx = Ctx::load(&cwd, os).await?;
-        match cmd {
-            Cmd::Run { arch, fetch, command, .. } => {
-                if let Some(arch) = arch {
-                    ctx.repo.select_arch(&arch)?;
-                }
-                run::run(&ctx, command, fetch).await
-            }
-            Cmd::Warm { command } => warm::warm(&ctx, command).await,
-        }
-    }
-    .await;
-    match result {
+    match execute(Cli::parse().command).await {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("offload: {e:#}");

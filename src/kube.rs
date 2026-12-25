@@ -1,5 +1,3 @@
-use crate::backend::Job;
-use crate::job;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::path::Path;
@@ -28,10 +26,9 @@ impl Kube {
         Kube { bin, base }
     }
 
-    /// Creates the Job and waits for its pod to run; returns the pod's name.
-    pub async fn start(&self, job: &Job<'_>) -> Result<String> {
-        self.create(&job::spec(job)).await?;
-        wait_running(self, job.name).await
+    /// Waits for the Job's pod to run and returns its name.
+    pub async fn wait_running(&self, job: &str, on_pending: impl Fn(bool)) -> Result<String> {
+        wait_running(self, job, on_pending).await
     }
 
     pub async fn preempted(&self, job: &str) -> bool {
@@ -88,6 +85,29 @@ impl Kube {
             .await;
     }
 
+    pub async fn stop_confirmed(&self, job: &str) -> Result<()> {
+        let out = self
+            .command(&[
+                "delete",
+                "job",
+                job,
+                "--cascade=foreground",
+                "--wait=true",
+                "--timeout=25s",
+                "--ignore-not-found",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        if !out.status.success() {
+            bail!("cannot delete the job: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        if !self.pods(job).await?["items"].as_array().is_some_and(Vec::is_empty) {
+            bail!("cannot confirm removal of the job's pods");
+        }
+        Ok(())
+    }
+
     /// `kubectl exec POD -- ARGS`, with stdin on or off; the caller sets the other streams.
     pub fn exec(&self, pod: &str, stdin: bool, args: &[String]) -> Command {
         let mut cmd = self.command(&["exec"]);
@@ -111,14 +131,15 @@ fn preempted_by(pods: &Value) -> bool {
         .is_some_and(|cs| cs.iter().any(|c| c["type"] == "DisruptionTarget" && c["reason"] == "PreemptionByScheduler"))
 }
 
-async fn wait_running(kube: &Kube, job: &str) -> Result<String> {
+async fn wait_running(kube: &Kube, job: &str, on_pending: impl Fn(bool)) -> Result<String> {
     let started = Instant::now();
     let mut said = false;
     loop {
         let pods = kube.pods(job).await?;
         if let Some(pod) = pod_of(&pods) {
             let name = pod["metadata"]["name"].as_str().unwrap_or_default().to_string();
-            match pod["status"]["phase"].as_str().unwrap_or_default() {
+            let phase = pod["status"]["phase"].as_str().unwrap_or_default();
+            match phase {
                 "Running" => return Ok(name),
                 "Succeeded" | "Failed" => bail!("the job's pod ended before the command ran"),
                 _ => {}
@@ -139,9 +160,13 @@ async fn wait_running(kube: &Kube, job: &str) -> Result<String> {
                 eprintln!("offload: waiting for capacity ({})", c["message"].as_str().unwrap_or_default());
                 said = true;
             }
-        } else if !said && started.elapsed() > Duration::from_secs(20) {
-            eprintln!("offload: waiting for capacity (the job has no pod yet)");
-            said = true;
+            on_pending(phase == "Pending");
+        } else {
+            on_pending(pods["items"].as_array().is_some_and(Vec::is_empty));
+            if !said && started.elapsed() > Duration::from_secs(20) {
+                eprintln!("offload: waiting for capacity (the job has no pod yet)");
+                said = true;
+            }
         }
         tokio::time::sleep(POLL).await;
     }

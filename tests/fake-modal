@@ -9,12 +9,14 @@ set -u
 d=${FAKE_MODAL_DIR:?FAKE_MODAL_DIR is not set}
 mkdir -p "$d/tmp"
 
+options=()
 while [ $# -gt 0 ]; do
   case $1 in
-    --app | --env) shift 2 ;;
+    --app | --env) options+=("$1" "$2"); shift 2 ;;
     *) break ;;
   esac
 done
+printf '%s\n' "${options[*]}" >> "$d/options"
 verb=$1
 shift
 echo "$verb $*" >> "$d/calls"
@@ -41,6 +43,10 @@ case $verb in
     shift # the sandbox id
     [ "${1:-}" != -- ] || shift
     export OFFLOAD_WORKDIR="$d/work" TMPDIR="$d/tmp"
+    if [ "$*" = 'uname -sm' ]; then
+      printf '%s\n' "${FAKE_MODAL_PLATFORM:-Linux x86_64}"
+      exit 0
+    fi
     # `sh -c SCRIPT sh COMMAND...` is the command; the other scripts have no extra arguments.
     [ $# -le 4 ] || touch "$d/running"
     "$@"
@@ -49,6 +55,17 @@ case $verb in
     exit "$rc"
     ;;
   terminate)
+    echo "$1" >> "$d/terminated"
+    ;;
+  terminate-id)
+    if [ -n "${FAKE_TERMINATE_GATE:-}" ]; then
+      touch "$d/terminating"
+      read -r line < "$FAKE_TERMINATE_GATE" || :
+    fi
+    if [ -n "${FAKE_TERMINATE_FAIL:-}" ]; then
+      echo 'lost termination response' >&2
+      exit 1
+    fi
     echo "$1" >> "$d/terminated"
     ;;
   snapshot)

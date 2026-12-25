@@ -3,8 +3,13 @@ use serde_json::{Value, json};
 
 /// A Job name that Kubernetes accepts: lower-case alphanumerics and dashes, at most 63 characters.
 pub fn job_name(repo: &str, id: &str) -> String {
-    let repo: String =
-        repo.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(40).collect();
+    let max_repo = 40.min(63usize.saturating_sub("offload--".len() + id.len()));
+    let repo: String = repo
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(max_repo)
+        .collect();
     format!("offload-{}-{id}", repo.trim_matches('-'))
 }
 

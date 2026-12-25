@@ -1,5 +1,5 @@
-use crate::backend::Job;
-use crate::config::SshConfig;
+use crate::backend::{Job, check_platform};
+use crate::config::{Os, SshConfig};
 use crate::run::quote;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
@@ -7,7 +7,7 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-/// A Mac reached over ssh (`$OFFLOAD_SSH` replaces `ssh` in tests). A job is a directory `$HOME/<dir>/<name>` holding
+/// A host reached over ssh (`$OFFLOAD_SSH` replaces `ssh` in tests). A job is a directory `$HOME/<dir>/<name>` holding
 /// `env` (sourced before every command), `work` (the checkout) and `pids` (one process group id per running command).
 #[derive(Debug, Clone)]
 pub struct Ssh {
@@ -16,10 +16,13 @@ pub struct Ssh {
     dir: String,
     env: BTreeMap<String, String>,
     wrapper: Vec<String>,
+    os: Os,
+    arch: Option<&'static str>,
+    limited: bool,
 }
 
 impl Ssh {
-    pub fn new(config: &SshConfig) -> Ssh {
+    pub fn new(config: &SshConfig, os: Os, arch: Option<&'static str>, limited: bool) -> Ssh {
         let bin = std::env::var("OFFLOAD_SSH").ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "ssh".into());
         Ssh {
             bin,
@@ -27,6 +30,9 @@ impl Ssh {
             dir: config.dir.clone(),
             env: config.env.clone(),
             wrapper: config.wrapper.clone(),
+            os,
+            arch,
+            limited,
         }
     }
 
@@ -48,20 +54,29 @@ impl Ssh {
         format!("\"$HOME\"/{}/{}", quote(&self.dir), quote(name))
     }
 
+    pub async fn check_platform(&self) -> Result<()> {
+        if let Some(arch) = self.arch {
+            check_platform(self.command("uname -sm"), self.os, arch).await?;
+        }
+        Ok(())
+    }
+
     /// Creates the job directory and its `env`; returns `<dir>/<name>`, which `exec` addresses.
-    pub async fn start(&self, job: &Job<'_>) -> Result<String> {
+    pub async fn create(&self, job: &Job<'_>) -> Result<String> {
         let j = self.job_dir(job.name);
         let mut env = format!(
             "export OFFLOAD_JOB_DIR={j}\n\
              export OFFLOAD_WORKDIR=\"$OFFLOAD_JOB_DIR\"/work\n\
              export CARGO_BUILD_JOBS={}\n\
-             export PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n",
-            job.resources.cargo_jobs
+             export PATH=\"$HOME/.cargo/bin:{}/usr/local/bin:$PATH\"\n",
+            job.resources.cargo_jobs,
+            if self.os == Os::Macos { "/opt/homebrew/bin:" } else { "" },
         );
         for (k, v) in &self.env {
             env.push_str(&format!("export {k}={}\n", quote(v)));
         }
-        let remote = format!("J={j}; mkdir -p \"$J/pids\" \"$J/work\" && cat > \"$J/env\"");
+        let exclusive = if self.limited { "mkdir -p \"${J%/*}\" && mkdir \"$J\" && " } else { "" };
+        let remote = format!("J={j}; {exclusive}mkdir -p \"$J/pids\" \"$J/work\" && cat > \"$J/env\"");
         let mut child = self
             .command(&remote)
             .stdin(Stdio::piped())
@@ -80,16 +95,41 @@ impl Ssh {
         Ok(format!("{}/{}", self.dir, job.name))
     }
 
-    /// Runs `args` in its own process group, so `stop` can end the whole tree; the status is the command's.
+    /// Runs `args` in its own process group and returns the command's exit status.
     pub fn exec(&self, target: &str, _stdin: bool, args: &[String]) -> Command {
-        let argv: Vec<String> = args.iter().map(|a| quote(a)).collect();
+        let argv = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
+        if self.limited {
+            // Acquire before launching anything. Only a normally reaped, empty group releases the gate.
+            let remote = format!(
+                "J=\"$HOME\"/{}; mkdir \"$J/gate\" || exit 1; set -m; \
+                 ( . \"$J/env\" && exec {argv} ) & g=$!; echo \"$g\" > \"$J/gate/pgid\"; wait \"$g\"; rc=$?; \
+                 if kill -0 -- -\"$g\" 2>/dev/null; then echo 'offload: SSH process group is still active' >&2; exit 1; fi; \
+                 rm \"$J/gate/pgid\" && rmdir \"$J/gate\" || exit 1; exit \"$rc\"",
+                quote(target),
+            );
+            return self.command(&remote);
+        }
         let remote = format!(
             ". \"$HOME\"/{}/env || exit 1; set -m; {} & g=$!; echo $g > \"$OFFLOAD_JOB_DIR/pids/$$\"; wait $g; rc=$?; \
              rm -f \"$OFFLOAD_JOB_DIR/pids/$$\"; exit $rc",
             quote(target),
-            argv.join(" ")
+            argv
         );
         self.command(&remote)
+    }
+
+    pub async fn stop_confirmed(&self, name: &str) -> Result<()> {
+        let j = self.job_dir(name);
+        // Rename with the gate still held so a delayed exec cannot enter during directory removal.
+        let remote = format!(
+            "J={j}; mkdir \"$J/gate\" || exit 1; [ ! -e \"$J.stopped\" ] && \
+             mv \"$J\" \"$J.stopped\" && rm -rf \"$J.stopped\""
+        );
+        let out = self.command(&remote).stdin(Stdio::null()).output().await?;
+        if !out.status.success() {
+            bail!("cannot confirm SSH job cleanup: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
     }
 
     /// Best effort: ends every command of the job, then removes its directory.
