@@ -1,3 +1,4 @@
+pub mod artifacts;
 pub mod backend;
 pub mod config;
 pub mod git;

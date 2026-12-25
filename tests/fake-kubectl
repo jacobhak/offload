@@ -78,6 +78,9 @@ case $verb in
       exit 0
     fi
     export OFFLOAD_WORKDIR="$d/work" TMPDIR="$d/tmp"
+    if [ -n "${FAKE_FETCH_ARCHIVE:-}" ] && [[ "${3:-}" == *'exec tar -cf - --'* ]]; then
+      exec cat "$FAKE_FETCH_ARCHIVE"
+    fi
     # `sh -c SCRIPT sh COMMAND...` is the command; the receive and result scripts have no extra arguments.
     if [ $# -gt 4 ]; then
       touch "$d/running"
