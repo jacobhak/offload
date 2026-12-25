@@ -141,12 +141,21 @@ fn now_ms() -> i64 {
     millis(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default())
 }
 
-fn state_dir() -> Result<PathBuf> {
+pub(crate) fn state_dir() -> Result<PathBuf> {
     let xdg = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
     let base = xdg.or_else(|| {
         std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join(".local/state"))
     });
     Ok(base.context("no absolute XDG_STATE_HOME or HOME")?.join("offload"))
+}
+
+pub(crate) fn private_directory(dir: &Path) -> Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        bail!("state directory must be private and not a symlink");
+    }
+    Ok(())
 }
 
 struct Store {
@@ -162,11 +171,7 @@ impl Store {
     }
 
     fn open_at(dir: &Path) -> Result<Self> {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        let meta = fs::symlink_metadata(dir)?;
-        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
-            bail!("state directory must be private and not a symlink");
-        }
+        private_directory(dir)?;
         let path = dir.join("runs.sqlite3");
         match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
             Ok(_) => {}
@@ -272,9 +277,8 @@ struct Recording {
 }
 
 impl Recording {
-    fn begin(kind: Kind, executable: &str) -> Result<Self> {
+    fn begin(kind: Kind, executable: &str, id: String) -> Result<Self> {
         let mut store = Store::open()?;
-        let id = uuid::Uuid::new_v4().simple().to_string();
         let path = store.lock_path(&id);
         let lock = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
         let started = Instant::now();
@@ -354,18 +358,24 @@ impl SlotSnapshot {
 
 /// Run metadata is best effort; admission and remote job markers require durable state.
 pub struct Tracker {
+    id: String,
     recording: RefCell<Option<Recording>>,
     warned: Cell<bool>,
 }
 
 impl Tracker {
     pub fn start(kind: Kind, executable: &str) -> Self {
-        let mut track = Self { recording: RefCell::new(None), warned: Cell::new(false) };
-        match Recording::begin(kind, executable) {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let mut track = Self { id, recording: RefCell::new(None), warned: Cell::new(false) };
+        match Recording::begin(kind, executable, track.id.clone()) {
             Ok(recording) => *track.recording.get_mut() = Some(recording),
             Err(e) => track.warn(Err(e)),
         }
         track
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
     }
 
     fn warn(&self, result: Result<()>) {

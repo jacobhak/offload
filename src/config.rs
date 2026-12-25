@@ -91,8 +91,10 @@ pub enum BackendConfig {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawUser {
-    #[serde(default = "default_retention", deserialize_with = "parse_retention")]
+    #[serde(default = "default_retention", deserialize_with = "parse_retention_days")]
     retention_days: Option<u32>,
+    #[serde(default = "default_artifact_retention", deserialize_with = "parse_artifact_retention")]
+    artifact_retention_hours: Option<u32>,
     backend: Option<String>,
     registry: Option<String>,
     kubeconfig: Option<String>,
@@ -109,11 +111,23 @@ fn default_retention() -> Option<u32> {
     Some(30)
 }
 
-fn parse_retention<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u32>, D::Error> {
+fn default_artifact_retention() -> Option<u32> {
+    Some(24)
+}
+
+fn parse_retention_days<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u32>, D::Error> {
+    parse_retention(input, "retention_days")
+}
+
+fn parse_artifact_retention<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u32>, D::Error> {
+    parse_retention(input, "artifact_retention_hours")
+}
+
+fn parse_retention<'de, D: serde::Deserializer<'de>>(input: D, field: &str) -> Result<Option<u32>, D::Error> {
     match toml::Value::deserialize(input)? {
         toml::Value::String(s) if s == "forever" => Ok(None),
-        toml::Value::Integer(days) if u32::try_from(days).is_ok() => Ok(Some(days as u32)),
-        _ => Err(serde::de::Error::custom("retention_days must be a nonnegative integer or \"forever\"")),
+        toml::Value::Integer(n) if u32::try_from(n).is_ok() => Ok(Some(n as u32)),
+        _ => Err(serde::de::Error::custom(format!("{field} must be a nonnegative integer or \"forever\""))),
     }
 }
 
@@ -414,6 +428,10 @@ impl User {
 
     pub(crate) fn retention_days() -> Result<Option<u32>> {
         Ok(Self::read_raw()?.map_or_else(default_retention, |raw| raw.retention_days))
+    }
+
+    pub(crate) fn artifact_retention_hours() -> Result<Option<u32>> {
+        Ok(Self::read_raw()?.map_or_else(default_artifact_retention, |raw| raw.artifact_retention_hours))
     }
 
     pub fn configured_destinations() -> Result<Vec<String>> {

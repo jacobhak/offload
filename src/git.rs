@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
@@ -119,7 +120,7 @@ pub fn new_id() -> String {
 pub async fn snapshot(root: &Path) -> Result<Snapshot> {
     let id = new_id();
     let dir = std::env::temp_dir().join(format!("offload-{id}"));
-    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let mut snap = Snapshot { commit: String::new(), head: None, bundle: dir.join("in.bundle"), dir, id };
     // The scratch directory goes away with `snap`, also on an error below.
     let index = snap.dir.join("index");

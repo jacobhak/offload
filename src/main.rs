@@ -1,8 +1,10 @@
 use clap::{Parser, Subcommand};
+use offload::artifacts;
 use offload::config::Os;
-use offload::run::{self, Ctx};
+use offload::run::{self, Ctx, Fetch};
 use offload::state::{self, Completion, Kind, Outcome, Report, Tracker};
 use offload::warm;
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(version, about = "Runs build and test commands on remote workers")]
@@ -27,6 +29,9 @@ enum Cmd {
         /// After the command succeeds, copy this file or directory of the worktree back, ignored files included
         #[arg(long, value_name = "PATH")]
         fetch: Vec<String>,
+        /// After the command exits, copy this file or directory back even if the command failed
+        #[arg(long, value_name = "PATH")]
+        fetch_always: Vec<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
@@ -46,6 +51,11 @@ enum Cmd {
     Fleet,
     /// Summarize local run counts and durations by destination and kind (JSON)
     Usage,
+    /// List or retrieve retained local artifacts
+    Artifacts {
+        #[command(subcommand)]
+        command: ArtifactCmd,
+    },
     /// Show which destination was used and any policy observations for a local run (JSON)
     Explain { id: String },
     /// Release a retained slot only after independently verifying all remote work stopped
@@ -58,6 +68,20 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum ArtifactCmd {
+    /// List runs with retained artifacts and their fetched paths (JSON)
+    List { run_id: Option<String> },
+    /// Copy a retained path (or a file inside it) to a new file or directory
+    Get {
+        run_id: String,
+        path: PathBuf,
+        /// Write to this destination instead of the path's basename in the current directory
+        #[arg(long, value_name = "DESTINATION")]
+        output: Option<PathBuf>,
+    },
+}
+
 async fn execute(cmd: Cmd) -> anyhow::Result<i32> {
     let (kind, command) = match &cmd {
         Cmd::Run { command, .. } => (Kind::Run, command),
@@ -66,6 +90,13 @@ async fn execute(cmd: Cmd) -> anyhow::Result<i32> {
         Cmd::History => return Report::History.print().map(|()| 0),
         Cmd::Fleet => return Report::Fleet.print().map(|()| 0),
         Cmd::Usage => return Report::Usage.print().map(|()| 0),
+        Cmd::Artifacts { command } => {
+            let result = match command {
+                ArtifactCmd::List { run_id } => artifacts::list(run_id.as_deref()),
+                ArtifactCmd::Get { run_id, path, output } => artifacts::get(run_id, path, output.as_deref()),
+            };
+            return result.map(|()| 0);
+        }
         Cmd::Explain { id } => return Report::Explain(id.clone()).print().map(|()| 0),
         Cmd::Recover { run_id, .. } => return state::recover_confirmed_stopped(run_id).map(|()| 0),
     };
@@ -73,7 +104,8 @@ async fn execute(cmd: Cmd) -> anyhow::Result<i32> {
     let result = async {
         let cwd = std::env::current_dir()?;
         match cmd {
-            Cmd::Run { destination, os, arch, fetch, command } => {
+            Cmd::Run { destination, os, arch, fetch, fetch_always, command } => {
+                let fetch = Fetch { on_success: fetch, always: fetch_always };
                 run::run(&cwd, destination.as_deref(), os, arch.as_deref(), command, fetch, &track).await
             }
             Cmd::Warm { destination, command } => {

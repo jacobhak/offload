@@ -1,3 +1,4 @@
+use crate::artifacts::{self, Fetched};
 use crate::backend::{Backend, Job};
 use crate::config::{Destination, Limits, Os, Repo, RepoRequest, User};
 use crate::git::{self, Applied, Snapshot};
@@ -8,7 +9,7 @@ use crate::state::{Completion, Outcome, Phase, Tracker};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -191,26 +192,24 @@ git bundle create -q - refs/offload/result ^refs/offload/snapshot
 
 const RUN_SCRIPT: &str = r#"cd "$OFFLOAD_WORKDIR" && exec "$@""#;
 
-/// Checks that each path stays inside the worktree (relative, no `..`) and returns them without `./` and trailing slashes.
-pub fn check_fetch(paths: &[String]) -> Result<Vec<String>> {
-    paths
-        .iter()
-        .map(|p| {
-            let path = Path::new(p);
-            let mut parts = Vec::new();
-            for c in path.components() {
-                match c {
-                    Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
-                    Component::CurDir => {}
-                    _ => bail!("--fetch {p}: a path must be relative and stay inside the worktree"),
-                }
-            }
-            if parts.is_empty() {
-                bail!("--fetch {p}: not a path inside the worktree");
-            }
-            Ok(parts.join("/"))
-        })
-        .collect()
+pub struct Fetch {
+    pub on_success: Vec<String>,
+    pub always: Vec<String>,
+}
+
+impl Fetch {
+    fn validate(self) -> Result<Self> {
+        fn check(flag: &str, paths: Vec<String>) -> Result<Vec<String>> {
+            paths
+                .iter()
+                .map(|path| {
+                    let clean = artifacts::relative(Path::new(path)).with_context(|| format!("{flag} {path:?}"))?;
+                    Ok(clean.into_os_string().into_string().expect("normalized UTF-8 path"))
+                })
+                .collect()
+        }
+        Ok(Self { on_success: check("--fetch", self.on_success)?, always: check("--fetch-always", self.always)? })
+    }
 }
 
 /// Single-quotes `s` for sh.
@@ -218,26 +217,38 @@ pub(crate) fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// Writes the named files and directories of the checkout to stdout as a tar archive.
-fn fetch_script(paths: &[String]) -> String {
-    let list: Vec<String> = paths.iter().map(|p| quote(p)).collect();
-    format!("cd \"$OFFLOAD_WORKDIR\" && exec tar -cf - -- {}", list.join(" "))
+fn fetch_script(path: &str) -> String {
+    format!(
+        r#"set -e
+cd "$OFFLOAD_WORKDIR"
+path={}
+p=$path
+while [ "${{p%/*}}" != "$p" ]; do
+    p=${{p%/*}}
+    if [ -L "$p" ]; then
+        printf 'symlink in artifact path: %s\n' "$p" >&2
+        exit 1
+    fi
+done
+exec tar -cf - -- "$path"
+"#,
+        quote(path)
+    )
 }
 
-/// Runs `command` in a Job and returns its exit status; SIGINT, SIGTERM and SIGHUP cancel it. When the command
-/// succeeds, the files and directories in `fetch` (relative to the worktree, ignored ones included) are copied back.
+/// Runs `command` in a Job, copies back requested artifacts, and returns its exit status.
 pub async fn run(
     cwd: &Path,
     destination: Option<&str>,
     os: Option<Os>,
     arch: Option<&str>,
     command: Vec<String>,
-    fetch: Vec<String>,
+    fetch: Fetch,
     track: &Tracker,
 ) -> Result<Completion> {
     let user = User::load()?;
     let live = Mutex::new(Live::default());
-    let fetch = check_fetch(&fetch)?;
+    let fetch = fetch.validate()?;
     let work = RunWork { command: &command, fetch: &fetch, live: &live, track };
     match user {
         User::Fleet { destinations, policy: Some(policy) } if destination.is_none() && policy.automatic => {
@@ -462,7 +473,7 @@ impl From<Completion> for RouteStep {
 
 struct RunWork<'a> {
     command: &'a [String],
-    fetch: &'a [String],
+    fetch: &'a Fetch,
     live: &'a Mutex<Live>,
     track: &'a Tracker,
 }
@@ -579,20 +590,45 @@ async fn attempt(work: &RunWork<'_>, ctx: &Ctx, snap: &Snapshot, started: Starte
             }
         }
     }
-    if completion.code == 0
-        && !fetch.is_empty()
-        && let Err(e) = fetch_paths(&ctx.backend, &pod, &repo.root, &snap.dir().join("fetch.tar"), fetch).await
-    {
-        eprintln!("offload: could not fetch {}: {e:#}", fetch.join(", "));
+    let mut paths: BTreeSet<&str> = fetch.always.iter().map(String::as_str).collect();
+    if code == 0 {
+        paths.extend(fetch.on_success.iter().map(String::as_str));
+    }
+    let mut fetched = Vec::new();
+    let mut fetch_failed = false;
+    for (i, path) in paths.into_iter().enumerate() {
+        match fetch_path(&ctx.backend, &pod, snap.dir(), i, path).await {
+            Ok(item) => {
+                if let Err(e) = item.install(&repo.root) {
+                    eprintln!("offload: could not copy fetched {path} into the worktree: {e:#}");
+                    fetch_failed = true;
+                }
+                fetched.push(item);
+            }
+            Err(e) => {
+                eprintln!("offload: could not fetch {path}: {e:#}");
+                fetch_failed = true;
+            }
+        }
+    }
+    match artifacts::retain(track.id(), &fetched) {
+        Ok(true) => eprintln!("offload: artifacts retained for run {}", track.id()),
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("offload: could not retain fetched artifacts: {e:#}");
+            fetch_failed = true;
+        }
+    }
+    if code == 0 && fetch_failed {
         completion = Completion { outcome: Outcome::Error, code: 1 };
     }
     Ok(Attempt::Done(completion))
 }
 
-/// Copies `paths` out of the job's checkout into `root`, replacing what is there. `scratch` holds the archive meanwhile.
-async fn fetch_paths(backend: &Backend, pod: &str, root: &Path, scratch: &Path, paths: &[String]) -> Result<()> {
-    let args = ["sh".to_string(), "-c".to_string(), fetch_script(paths)];
-    let file = std::fs::File::create(scratch)?;
+async fn fetch_path(backend: &Backend, pod: &str, scratch: &Path, index: usize, path: &str) -> Result<Fetched> {
+    let args = ["sh".to_string(), "-c".to_string(), fetch_script(path)];
+    let archive = scratch.join("fetch.tar");
+    let file = std::fs::File::create(&archive)?;
     let out = backend
         .exec(pod, false, &args)
         .stdin(Stdio::null())
@@ -604,22 +640,7 @@ async fn fetch_paths(backend: &Backend, pod: &str, root: &Path, scratch: &Path, 
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    let untar = tokio::process::Command::new("tar")
-        .arg("-xf")
-        .arg(scratch)
-        .arg("-C")
-        .arg(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("cannot run tar")?;
-    if !untar.status.success() {
-        bail!("tar: {}", String::from_utf8_lossy(&untar.stderr).trim());
-    }
-    Ok(())
+    Fetched::unpack(std::fs::File::open(archive)?, path, &scratch.join(format!("artifact-{index}")))
 }
 
 pub(crate) async fn receive(backend: &Backend, pod: &str, snap: &git::Snapshot) -> Result<()> {

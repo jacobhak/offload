@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 struct Env {
     dir: PathBuf,
@@ -196,6 +196,16 @@ impl Env {
         let out =
             self.cli().current_dir(&self.dir).env("XDG_CONFIG_HOME", self.dir.join(config)).arg(sub).output().unwrap();
         assert!(out.status.success(), "{sub}: {}", stderr(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn artifacts(&self, args: &[&str]) -> Output {
+        self.cli().current_dir(&self.dir).arg("artifacts").args(args).output().unwrap()
+    }
+
+    fn artifact_list(&self) -> Value {
+        let out = self.artifacts(&["list"]);
+        assert!(out.status.success(), "{}", stderr(&out));
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
@@ -540,13 +550,40 @@ fn a_command_that_changes_nothing_applies_nothing() {
 #[test]
 fn fetched_paths_come_back_even_when_ignored() {
     let env = Env::new();
+    env.write(".gitignore", "ignored.txt\nout/\n");
     let script = "mkdir -p out/sub && echo bin > out/sub/tool && echo more > out/more && echo i > ignored.txt";
-    let out = env.run_with(&["--fetch", "ignored.txt", "--fetch", "./out/"], &["sh", "-c", script]);
+    let out = env.run_with(&["--fetch", "ignored.txt", "--fetch-always", "./out/"], &["sh", "-c", script]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(env.read("ignored.txt"), "i\n");
     assert_eq!(env.read("out/sub/tool"), "bin\n");
     assert_eq!(env.read("out/more"), "more\n");
     assert_eq!(env.refs(), Vec::<String>::new());
+    let history = env.report("history");
+    let id = history[0]["id"].as_str().unwrap();
+    assert_eq!(env.artifact_list(), json!([{ "run_id": id, "paths": ["ignored.txt", "out"] }]));
+    assert!(stderr(&out).contains(&format!("artifacts retained for run {id}")));
+
+    std::fs::remove_dir_all(env.repo()).unwrap();
+    let out = env.artifacts(&["get", id, "./out/sub/tool"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(env.dir.join("tool")).unwrap(), "bin\n");
+    let out = env.artifacts(&["get", id, "out", "--output", "saved"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(env.dir.join("saved/more")).unwrap(), "more\n");
+    let out = env.artifacts(&["get", id, "ignored.txt"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(env.dir.join("ignored.txt")).unwrap(), "i\n");
+    for (run_id, path, output) in [
+        ("../", "out", "not-created"),
+        (id, "../out", "not-created"),
+        (id, "/out", "not-created"),
+        (id, "out/sub/missing", "not-created"),
+        (id, "out/sub/tool", "ignored.txt"),
+    ] {
+        assert!(!env.artifacts(&["get", run_id, path, "--output", output]).status.success());
+    }
+    assert!(!env.dir.join("not-created").exists());
+    assert_eq!(std::fs::read_to_string(env.dir.join("ignored.txt")).unwrap(), "i\n");
 }
 
 #[test]
@@ -567,6 +604,183 @@ fn nothing_is_fetched_when_the_command_fails() {
     let out = env.run_with(&["--fetch", "ignored.txt"], &["sh", "-c", "echo i > ignored.txt; exit 4"]);
     assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
     assert!(!env.repo().join("ignored.txt").exists());
+    assert_eq!(env.artifact_list(), json!([]));
+}
+
+#[test]
+fn fetch_always_keeps_diagnostics_without_replacing_the_command_exit_code() {
+    let env = Env::new();
+    env.write(".gitignore", "ignored.txt\nlog/\n");
+    let out = env.run_with(
+        &["--fetch", "ignored.txt", "--fetch-always", "missing", "--fetch-always", "log"],
+        &["sh", "-c", "mkdir log; echo details > log/test.log; echo i > ignored.txt; exit 42"],
+    );
+    assert_eq!(out.status.code(), Some(42), "{}", stderr(&out));
+    assert!(stderr(&out).contains("could not fetch missing:"));
+    assert!(!env.repo().join("ignored.txt").exists());
+    assert_eq!(env.read("log/test.log"), "details\n");
+    let history = env.report("history");
+    assert_eq!(history[0]["outcome"], "command_failed");
+    let id = history[0]["id"].as_str().unwrap();
+    assert_eq!(env.artifact_list(), json!([{ "run_id": id, "paths": ["log"] }]));
+    let out = env.artifacts(&["get", id, "log/test.log", "--output", "failure.log"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(env.dir.join("failure.log")).unwrap(), "details\n");
+}
+
+#[test]
+fn artifact_retention_is_private_and_independent_of_history() {
+    let env = Env::new();
+    env.write_config("retention_days = 0\nregistry = 'reg.example'\n");
+    let args = ["sh", "-c", "echo first > ignored.txt"];
+    let out = env.run_with(&["--fetch", "ignored.txt"], &args);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.report_with_config("history", "cfg"), json!([]));
+    let retained = env.artifact_list();
+    let id = retained[0]["run_id"].as_str().unwrap();
+    let store = env.dir.join("xdg-state/offload/artifacts");
+    assert_eq!(store.metadata().unwrap().permissions().mode() & 0o077, 0);
+    let dir = File::open(store.join(id)).unwrap();
+    dir.set_modified(SystemTime::now() - Duration::from_secs(23 * 3600)).unwrap();
+    assert_eq!(env.artifact_list(), retained);
+    dir.set_modified(SystemTime::now() - Duration::from_secs(25 * 3600)).unwrap();
+
+    env.write_config("artifact_retention_hours = 'forever'\nregistry = 'reg.example'\n");
+    assert_eq!(env.artifact_list(), retained);
+    env.write_config("artifact_retention_hours = -1\nregistry = 'reg.example'\n");
+    let out = env.artifacts(&["list"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("artifact_retention_hours"));
+    assert!(store.join(id).exists());
+    env.write_config("registry = 'reg.example'\n");
+    assert_eq!(env.artifact_list(), json!([]));
+    assert!(!store.join(id).exists());
+
+    let out = env.run_with(&["--fetch", "ignored.txt"], &args);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let latest = env.artifact_list();
+    let latest = latest[0]["run_id"].as_str().unwrap();
+    env.write_config("artifact_retention_hours = 0\nregistry = 'reg.example'\n");
+    let out = env.run_with(&["--fetch", "ignored.txt"], &["sh", "-c", "echo second > ignored.txt"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.read("ignored.txt"), "second\n");
+    assert_eq!(env.artifact_list(), json!([]));
+    assert!(!store.join(latest).exists());
+    assert_eq!(env.report("history").as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn simultaneous_runs_keep_separate_artifacts() {
+    let first = Env::new();
+    let second = Env::new();
+    let gate = second.fifo("diagnostics-gate");
+    let mut run = second
+        .command_with(
+            "run",
+            &["--fetch", "ignored.txt"],
+            &[],
+            &[
+                "sh",
+                "-c",
+                "echo second > ignored.txt; echo ready; read -r line < \"$1\" || :",
+                "sh",
+                gate.to_str().unwrap(),
+            ],
+        )
+        .env("XDG_STATE_HOME", first.dir.join("xdg-state"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(run.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+    assert_eq!(ready, "ready\n");
+    let gate = OpenOptions::new().write(true).open(gate).unwrap();
+    let active = first.report("ps");
+    let second_id = active[0]["id"].as_str().unwrap();
+    assert_eq!(first.artifact_list(), json!([]));
+    let out = first.run_with(&["--fetch", "ignored.txt"], &["sh", "-c", "echo first > ignored.txt"]);
+    drop(gate);
+    let other = run.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(other.status.success(), "{}", stderr(&other));
+    let retained = first.artifact_list();
+    assert_eq!(retained.as_array().unwrap().len(), 2);
+    for artifact in retained.as_array().unwrap() {
+        let id = artifact["run_id"].as_str().unwrap();
+        let expected = if id == second_id { "second" } else { "first" };
+        let out = first.artifacts(&["get", id, "ignored.txt", "--output", expected]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(std::fs::read_to_string(first.dir.join(expected)).unwrap().trim(), expected);
+    }
+}
+
+#[test]
+fn archives_cannot_write_outside_the_requested_path_or_install_links() {
+    let env = Env::new();
+    let outside = env.dir.join("outside");
+    let archive_path = env.dir.join("archive.tar");
+    env.write(".gitignore", "out/\n");
+    for (name, kind) in [
+        ("out/../../outside", tar::EntryType::Regular),
+        ("/out", tar::EntryType::Regular),
+        ("a.txt", tar::EntryType::Regular),
+        ("out/link", tar::EntryType::Symlink),
+        ("out/link", tar::EntryType::Link),
+    ] {
+        let mut archive = tar::Builder::new(File::create(&archive_path).unwrap());
+        let payload = if kind.is_file() { b"bad".as_slice() } else { b"".as_slice() };
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_link_name("../../outside").unwrap();
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_cksum();
+        archive.append(&header, payload).unwrap();
+        archive.finish().unwrap();
+        let out = env
+            .command_with(
+                "run",
+                &["--fetch-always", "out"],
+                &[("FAKE_FETCH_ARCHIVE", archive_path.to_str().unwrap())],
+                &["true"],
+            )
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{name}: {}", stderr(&out));
+        assert!(stderr(&out).contains("could not fetch out:"));
+        assert!(!outside.exists());
+        assert!(!env.repo().join("out").exists());
+        assert_eq!(env.read("a.txt"), "one\n");
+        assert_eq!(env.artifact_list(), json!([]));
+    }
+}
+
+#[test]
+fn fetched_paths_do_not_follow_local_or_remote_parent_symlinks() {
+    let env = Env::new();
+    let outside = env.dir.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("log"), "untouched").unwrap();
+    env.write(".gitignore", "out\n");
+    std::os::unix::fs::symlink(&outside, env.repo().join("out")).unwrap();
+    let out = env.run_with(&["--fetch", "out/log"], &["sh", "-c", "mkdir out; echo remote > out/log"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("unsafe or inaccessible directory"));
+    assert_eq!(std::fs::read_to_string(outside.join("log")).unwrap(), "untouched");
+    let kept = env.artifact_list();
+    let id = kept[0]["run_id"].as_str().unwrap();
+    assert!(env.artifacts(&["get", id, "out/log"]).status.success());
+    assert_eq!(std::fs::read_to_string(env.dir.join("log")).unwrap(), "remote\n");
+
+    let out = env.run_with(
+        &["--fetch-always", "out/log"],
+        &["sh", "-c", "ln -s \"$1\" out; exit 7", "sh", outside.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(7), "{}", stderr(&out));
+    assert!(stderr(&out).contains("symlink in artifact path: out"));
+    assert_eq!(env.artifact_list(), kept);
 }
 
 #[test]
@@ -581,10 +795,12 @@ fn a_missing_fetch_path_fails_the_run() {
 #[test]
 fn fetch_paths_outside_the_worktree_are_refused_before_a_job_starts() {
     let env = Env::new();
-    for bad in ["../x", "/etc/passwd", "a/../../x", ".", ""] {
-        let out = env.run_with(&["--fetch", bad], &["true"]);
-        assert_eq!(out.status.code(), Some(1), "{bad}");
-        assert!(stderr(&out).contains("--fetch"), "{bad}: {}", stderr(&out));
+    for flag in ["--fetch", "--fetch-always"] {
+        for bad in ["../x", "/etc/passwd", "a/../../x", ".git/config", ".", ""] {
+            let out = env.run_with(&[flag, bad], &["true"]);
+            assert_eq!(out.status.code(), Some(1), "{bad}");
+            assert!(stderr(&out).contains(flag), "{bad}: {}", stderr(&out));
+        }
     }
     assert_eq!(env.calls("create"), 0);
 }

@@ -364,13 +364,41 @@ so name what you want with `--fetch`, once per file or directory (relative to th
 offload run --arch arm64 --fetch target/release/widget -- cargo build --release
 ```
 
-When the command succeeds, each `--fetch` path is copied out of the job's checkout over the worktree, replacing what is
-there; when it fails nothing is fetched, and a path the job did not produce fails the run. Paths must stay inside the
-worktree.
+`--fetch` copies paths back only when the command succeeds. Use `--fetch-always` for logs and other diagnostics you
+want even when it fails:
+
+```sh
+offload run --fetch-always target/test-logs -- ./scripts/test.sh
+```
+
+Paths must be relative to the worktree. Only regular files and directories can be fetched; paths through symlinks,
+links in the archive and `.git` paths are refused. Each path is fetched independently. A missing path or other fetch
+error fails a successful run, but does not replace a failed command's exit code. Fetching requires a reachable worker.
 
 `--arch amd64|arm64` (`x86_64` and `aarch64` also work) narrows the nodes a job may land on to one of the
 architectures `offload.toml` lists, so a binary built for fetching runs on the machine that fetches it. It is refused
 before a job starts when `offload.toml` does not list that architecture.
+
+### Retrieving retained artifacts
+
+Offload keeps a private copy of fetched paths under `$XDG_STATE_HOME/offload/artifacts` (default:
+`~/.local/state/offload/artifacts`). It prints the run ID on stderr when it retains artifacts. The ID matches the `id`
+field in `offload history` when history is enabled.
+
+```sh
+offload artifacts list                   # JSON with run_id and paths for each run
+offload artifacts list <run-id>          # only this run
+offload artifacts get <run-id> target/test-logs/suite.log --output suite.log
+```
+
+These commands work outside the repository and without backend credentials. `get` accepts a fetched file, directory,
+or any path inside a fetched directory. The destination must be new; without `--output` it is the path's basename in
+the current directory.
+
+Set `artifact_retention_hours` at the top of your user `config.toml`. The default is `24`. Expired copies are removed
+when offload next retains, lists, or retrieves artifacts. Set it to `0` to clear the store on next use and stop saving
+copies, or to `"forever"` to keep copies without an age limit. This setting does not affect worktree copies or
+`retention_days`.
 
 ## macOS jobs over ssh
 
@@ -384,7 +412,7 @@ env = { RUSTC_WRAPPER = "sccache" }   # optional: exported in every job
 # wrapper = ["build-queue", "--"]     # optional: the command is appended to your wrapper
 ```
 
-The worktree goes in, output streams back, and changes and `--fetch` paths come back as for Kubernetes. `--os macos` does
+The worktree goes in, output streams back, and changes and fetched paths come back as for Kubernetes. `--os macos` does
 not take `--arch` (the Mac is whatever it is) and ignores `image`; ssh runs non-interactively (`BatchMode`), so the key
 must work without a prompt. The Mac needs a standard user (no admin, no credentials) with git and rustup (so a
 repository's `rust-toolchain.toml` installs) on its `PATH`, plus whatever `env` names, such as sccache
@@ -439,7 +467,8 @@ unconfirmed reservations or changes remote snapshot lifetimes.
 
 - **Trust the destination.** The bundle includes Git history reachable from `HEAD`, tracked edits and non-ignored
   untracked files. Deleting a secret in a later commit doesn't remove it from history. Jobs can also send changes
-  back to your machine. `--fetch` replaces local paths without checking for concurrent edits.
+  back to your machine. Both fetch flags replace local files without checking for concurrent edits. Retained artifacts
+  are separate per run even when runs write to the same worktree.
 - **Limit what jobs can access.** Build scripts and dependencies run with the job's permissions. Keep credentials
   out of images, snapshots and build accounts. SSH jobs share the remote user's permissions and are not sandboxes.
 - **Check Kubernetes isolation.** offload disables automatic service account token mounting in its build pods.
