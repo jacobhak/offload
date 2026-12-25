@@ -44,7 +44,11 @@ case $verb in
     if [ "$n" -eq 0 ] && [ -n "${FAKE_FIRST_POLL_GATE:-}" ]; then
       read -r _ < "$FAKE_FIRST_POLL_GATE" || :
     fi
-    if [ "$n" -lt "${FAKE_PENDING_POLLS:-0}" ] ||
+    if [ -e "$d/assigned" ] && [ ! -e "$FAKE_PENDING_GATE" ]; then
+      jq -n --arg n "$name-pod" '{items: [{metadata: {name: $n}, spec: {nodeName: "worker"},
+        status: {phase: "Pending", conditions: [{type: "PodScheduled", status: "True"}],
+        containerStatuses: [{state: {waiting: {reason: "ContainerCreating"}}}]}}]}'
+    elif [ "$n" -lt "${FAKE_PENDING_POLLS:-0}" ] ||
        { [ -n "${FAKE_PENDING_GATE:-}" ] && [ ! -e "$FAKE_PENDING_GATE" ]; } ||
        { [ -e "$d/preempt_done" ] && [ -n "${FAKE_RETRY_PENDING_GATE:-}" ] && [ ! -e "$FAKE_RETRY_PENDING_GATE" ]; }; then
       jq -n --arg n "$name-pod" '{items: [{metadata: {name: $n}, status: {phase: "Pending", conditions: [

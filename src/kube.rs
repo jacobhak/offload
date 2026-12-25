@@ -8,6 +8,13 @@ use tokio::process::Command;
 
 const POLL: Duration = Duration::from_secs(1);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PodWait {
+    Unscheduled,
+    Pending,
+    Unknown,
+}
+
 /// Every call to the cluster goes through kubectl (`$KUBECTL`, default `kubectl`).
 #[derive(Debug, Clone)]
 pub struct Kube {
@@ -27,7 +34,7 @@ impl Kube {
     }
 
     /// Waits for the Job's pod to run and returns its name.
-    pub async fn wait_running(&self, job: &str, on_pending: impl Fn(bool)) -> Result<String> {
+    pub async fn wait_running(&self, job: &str, on_pending: impl FnMut(PodWait)) -> Result<String> {
         wait_running(self, job, on_pending).await
     }
 
@@ -131,7 +138,7 @@ fn preempted_by(pods: &Value) -> bool {
         .is_some_and(|cs| cs.iter().any(|c| c["type"] == "DisruptionTarget" && c["reason"] == "PreemptionByScheduler"))
 }
 
-async fn wait_running(kube: &Kube, job: &str, on_pending: impl Fn(bool)) -> Result<String> {
+async fn wait_running(kube: &Kube, job: &str, mut on_pending: impl FnMut(PodWait)) -> Result<String> {
     let started = Instant::now();
     let mut said = false;
     loop {
@@ -150,19 +157,29 @@ async fn wait_running(kube: &Kube, job: &str, on_pending: impl Fn(bool)) -> Resu
             {
                 bail!("cannot start the job: {reason}: {}", waiting["message"].as_str().unwrap_or_default());
             }
-            let unschedulable = pod["status"]["conditions"].as_array().and_then(|cs| {
-                cs.iter()
-                    .find(|c| c["type"] == "PodScheduled" && c["status"] == "False" && c["reason"] == "Unschedulable")
-            });
-            if let Some(c) = unschedulable
+            let scheduled =
+                pod["status"]["conditions"].as_array().and_then(|cs| cs.iter().find(|c| c["type"] == "PodScheduled"));
+            if let Some(c) = scheduled
+                && c["status"] == "False"
+                && c["reason"] == "Unschedulable"
                 && !said
             {
                 eprintln!("offload: waiting for capacity ({})", c["message"].as_str().unwrap_or_default());
                 said = true;
             }
-            on_pending(phase == "Pending");
+            let assigned = pod["spec"]["nodeName"].as_str().is_some_and(|name| !name.is_empty())
+                || scheduled.is_some_and(|c| c["status"] == "True");
+            on_pending(match phase {
+                "Pending" if !assigned => PodWait::Unscheduled,
+                "Pending" => PodWait::Pending,
+                _ => PodWait::Unknown,
+            });
         } else {
-            on_pending(pods["items"].as_array().is_some_and(Vec::is_empty));
+            on_pending(if pods["items"].as_array().is_some_and(Vec::is_empty) {
+                PodWait::Pending
+            } else {
+                PodWait::Unknown
+            });
             if !said && started.elapsed() > Duration::from_secs(20) {
                 eprintln!("offload: waiting for capacity (the job has no pod yet)");
                 said = true;

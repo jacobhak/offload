@@ -685,6 +685,34 @@ fn waiting_for_capacity_is_announced_once() {
 }
 
 #[test]
+fn kubernetes_queue_ends_at_assignment_before_container_startup() {
+    let env = Env::new();
+    let gate = env.state().join("ready");
+    let mut cmd = env.command("run", &[("FAKE_PENDING_GATE", gate.to_str().unwrap())], &["true"]);
+    let child = PendingRun(Some(cmd.stderr(Stdio::piped()).spawn().unwrap()));
+    await_polls(&env, 2);
+    assert_eq!(phases(&env.report("ps")[0]).last(), Some(&"kubernetes_queue"));
+    File::create(env.state().join("assigned")).unwrap();
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        let live = env.report("ps");
+        if phases(&live[0]).ends_with(&["start", "kubernetes_queue", "start"]) {
+            break;
+        }
+        assert!(Instant::now() < until, "{live}");
+        std::thread::yield_now();
+    }
+    File::create(gate).unwrap();
+    let out = child.finish();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let history = env.report("history");
+    let run = &history[0];
+    assert_eq!(phases(run).iter().filter(|&&p| p == "kubernetes_queue").count(), 1);
+    let queue = run["phases"].as_array().unwrap().iter().find(|p| p["phase"] == "kubernetes_queue").unwrap();
+    assert!(queue["duration_ms"].as_i64().unwrap() > 0);
+}
+
+#[test]
 fn killed_for_memory_is_reported() {
     let env = Env::new();
     let out = env.run(&[("FAKE_OOM", "1")], &["sh", "-c", "exit 137"]);
@@ -1308,6 +1336,7 @@ fn a_pending_kubernetes_run_passes_the_ordered_wait_threshold_without_rerouting(
     ));
     let gate = env.dir.join("schedule");
     let first_poll_gate = env.fifo("first-poll");
+    File::create(env.state().join("assigned")).unwrap();
     let child = PendingRun::start(&env, &gate, &first_poll_gate);
     await_polls(&env, 1);
     let ps = env.report("ps");

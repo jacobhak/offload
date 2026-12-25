@@ -1,5 +1,5 @@
 use crate::config::{BackendConfig, Destination, Os, Placement, Resources, normalize_arch};
-use crate::kube::Kube;
+use crate::kube::{Kube, PodWait};
 use crate::modal::Modal;
 use crate::ssh::Ssh;
 use anyhow::{Result, bail};
@@ -82,7 +82,7 @@ impl Backend {
     }
 
     /// Returns what `exec` addresses (pod name, sandbox id, or SSH directory).
-    pub async fn ready(&self, created: String, on_pending: impl Fn(bool)) -> Result<String> {
+    pub async fn ready(&self, created: String, on_pending: impl FnMut(PodWait)) -> Result<String> {
         match self {
             Backend::Kube(k) => k.wait_running(&created, on_pending).await,
             Backend::Modal(m) => {

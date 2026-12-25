@@ -69,6 +69,7 @@ pub enum Kind {
 pub enum Phase {
     PolicyWait,
     Queued,
+    KubernetesQueue,
     Snapshot,
     BaseLookup,
     Start,
@@ -86,6 +87,7 @@ impl Phase {
         match self {
             Self::PolicyWait => "policy_wait",
             Self::Queued => "queued",
+            Self::KubernetesQueue => "kubernetes_queue",
             Self::Snapshot => "snapshot",
             Self::BaseLookup => "base_lookup",
             Self::Start => "start",

@@ -414,6 +414,11 @@ JSON arrays:
 
 Times and durations are in milliseconds; timestamps are Unix time. Durations measure elapsed time in the offload client,
 including startup, transfers and cleanup, not remote compute time. A retry stays in the same run and repeats its phases.
+`queued` measures waiting for a local slot. `kubernetes_queue` measures time from observing a pending pod without
+an assigned node until the next poll sees it assigned or running. Job creation and container startup (including
+image pulls) count as `start`, which can appear on both sides of a queue wait. Short waits between polls may not
+be observed.
+
 If a client disappears without recording an outcome, the next offload command marks the run `interrupted`. Its finish
 timestamp is when offload detected the interruption; the total duration and exit code are unknown. This does not confirm
 that the remote job stopped. An unresolved destination appears as `null`.
