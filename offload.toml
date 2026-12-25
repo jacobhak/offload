@@ -1,0 +1,2 @@
+image = "mcr.microsoft.com/devcontainers/rust:1-bookworm"
+arch = ["amd64", "arm64"]
