@@ -2,6 +2,7 @@ use crate::backend::{Backend, Job};
 use crate::config::{Destination, Limits, Os, Repo, RepoRequest, User};
 use crate::git::{self, Applied, Snapshot};
 use crate::job;
+use crate::kube::PodWait;
 use crate::policy::{Decision, Evaluator, INTERVAL, RouteAction, Sample, Stage, Waits};
 use crate::state::{Completion, Outcome, Phase, Tracker};
 use anyhow::{Context, Result, bail};
@@ -97,10 +98,16 @@ impl Ctx {
         if let Some(remote) = &mut live.lock().unwrap().job {
             remote.created = Some(created.clone());
         }
+        let mut queued = false;
         let ready = self
             .backend
-            .ready(created, |pending| {
-                self.waits.set_wait(pending.then_some(Stage::KubernetesPending));
+            .ready(created, |wait| {
+                self.waits.set_wait((wait != PodWait::Unknown).then_some(Stage::KubernetesPending));
+                let unscheduled = wait == PodWait::Unscheduled;
+                if queued != unscheduled {
+                    queued = unscheduled;
+                    track.phase(if queued { Phase::KubernetesQueue } else { Phase::Start });
+                }
             })
             .await;
         self.waits.set_wait(None);
