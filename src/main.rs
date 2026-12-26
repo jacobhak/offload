@@ -40,6 +40,9 @@ enum Cmd {
         /// Forward a remote port to 127.0.0.1 while the command runs (REMOTE or [LOCAL]:REMOTE; 0 picks an ephemeral port)
         #[arg(long, value_name = "[LOCAL:]REMOTE")]
         port: Vec<PortSpec>,
+        /// Do not reuse or update incremental build caches for this run
+        #[arg(long)]
+        no_cache: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
@@ -130,9 +133,10 @@ async fn execute(cmd: Cmd) -> anyhow::Result<i32> {
     let result = async {
         let cwd = std::env::current_dir()?;
         match cmd {
-            Cmd::Run { destination, os, arch, fetch, fetch_always, port, command, .. } => {
+            Cmd::Run { destination, os, arch, fetch, fetch_always, port, no_cache, command, .. } => {
                 let fetch = Fetch { on_success: fetch, always: fetch_always };
-                run::run(&cwd, destination.as_deref(), os, arch.as_deref(), command, fetch, port, &track).await
+                run::run(&cwd, destination.as_deref(), os, arch.as_deref(), command, fetch, port, no_cache, &track)
+                    .await
             }
             Cmd::Warm { destination, command } => {
                 let ctx = Ctx::load(&cwd, destination.as_deref(), None, None, true, &track).await?;

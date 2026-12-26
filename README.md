@@ -38,7 +38,7 @@ and binaries for macOS on Apple Silicon. With the [GitHub CLI](https://cli.githu
 `gh attestation`):
 
 ```sh
-tag=v0.2.0
+tag=v0.3.0
 name=offload-$tag-x86_64-unknown-linux-musl  # or aarch64-unknown-linux-musl, aarch64-apple-darwin
 gh release download "$tag" -R jacobhak/offload -p "$name.tar.gz" -p SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS

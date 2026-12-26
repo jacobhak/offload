@@ -80,6 +80,7 @@ registry = "registry.example.com"          # required: prefixed to a repository'
 kubeconfig = "~/.config/offload/kubeconfig" # default
 # context = "..."                            # default: the kubeconfig's current context
 # namespace = "offload"                      # default
+# cache_host_path = "/var/cache/offload"     # optional: node-local dir for worktree cache_paths (requires relaxing baseline PSS)
 
 # Where jobs may land, for every repository. Every key is optional; the values shown are the defaults,
 # except avoid_node_labels.
@@ -95,6 +96,7 @@ kubeconfig = "~/.config/offload/kubeconfig" # default
 ```toml
 image = "offload-base/widget:main"   # prefixed with `registry` unless it names a host (a `.` before the first `/`)
 arch = ["amd64", "arm64"]            # architectures the image is built for; jobs only land on such nodes (default ["amd64"])
+# cache_paths = ["target"]           # optional: relative build-output paths preserved per worktree across runs (--no-cache skips)
 
 # Per-repository override of the `[placement]` above, key by key.
 # [placement]

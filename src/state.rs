@@ -62,6 +62,16 @@ const OBSERVATIONS: &str = "
     CREATE INDEX observations_run ON observations(run_id, sequence);
     PRAGMA user_version = 3;
 ";
+const CACHE_NODES: &str = "
+    CREATE TABLE IF NOT EXISTS cache_nodes (
+        destination TEXT NOT NULL,
+        worktree TEXT NOT NULL,
+        node TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (destination, worktree)
+    ) STRICT;
+    PRAGMA user_version = 4;
+";
 
 pub enum Kind {
     Run,
@@ -196,7 +206,7 @@ impl Store {
         db.busy_timeout(BUSY_TIMEOUT)?;
         db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
         let version = |db: &Connection| db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0));
-        if version(&db)? < 3 {
+        if version(&db)? < 4 {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if version(&tx)? == 0 {
                 tx.execute_batch(SCHEMA)?;
@@ -207,9 +217,12 @@ impl Store {
             if version(&tx)? == 2 {
                 tx.execute_batch(OBSERVATIONS)?;
             }
+            if version(&tx)? == 3 {
+                tx.execute_batch(CACHE_NODES)?;
+            }
             tx.commit()?;
         }
-        if version(&db)? != 3 {
+        if version(&db)? != 4 {
             bail!("unsupported state schema version");
         }
         let store = Self { dir: dir.to_path_buf(), db, retention_days: User::retention_days()? };
@@ -218,10 +231,12 @@ impl Store {
             None => {}
             Some(0) => {
                 store.db.execute("DELETE FROM runs WHERE finished_at_ms IS NOT NULL", [])?;
+                store.db.execute("DELETE FROM cache_nodes", [])?;
             }
             Some(days) => {
                 let cutoff = now_ms() - i64::from(days) * DAY_MS;
                 store.db.execute("DELETE FROM runs WHERE finished_at_ms < ?1", [cutoff])?;
+                store.db.execute("DELETE FROM cache_nodes WHERE updated_at_ms < ?1", [cutoff])?;
             }
         }
         Ok(store)
@@ -461,6 +476,34 @@ impl Tracker {
     pub fn phase(&self, phase: Phase) {
         self.emit(Event::Phase { phase: phase.name() });
         self.update(|r| r.phase(phase));
+    }
+
+    pub fn last_node(&self, destination: &str, worktree: &Path) -> Option<String> {
+        let record = self.recording.borrow();
+        let record = record.as_ref()?;
+        let key = worktree.canonicalize().unwrap_or_else(|_| worktree.to_path_buf());
+        record
+            .store
+            .db
+            .query_row(
+                "SELECT node FROM cache_nodes WHERE destination = ?1 AND worktree = ?2",
+                params![destination, key.to_string_lossy()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn record_node(&self, destination: &str, worktree: &Path, node: &str) {
+        let key = worktree.canonicalize().unwrap_or_else(|_| worktree.to_path_buf());
+        self.update(|r| {
+            r.store.db.execute(
+                "INSERT OR REPLACE INTO cache_nodes (destination, worktree, node, updated_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![destination, key.to_string_lossy(), node, now_ms()],
+            )?;
+            Ok(())
+        });
     }
 
     fn require<T>(&self, f: impl FnOnce(&Recording) -> Result<T>) -> Result<T> {

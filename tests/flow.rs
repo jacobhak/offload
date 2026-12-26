@@ -3081,3 +3081,183 @@ fn port_forwarding_rejects_duplicates_and_surfaces_backend_failure() {
     assert!(stderr(&modal_fail).contains("cannot forward ports to sandbox"), "{}", stderr(&modal_fail));
     assert!(stderr(&modal_fail).contains("sandbox has no tunnel for port"), "{}", stderr(&modal_fail));
 }
+
+#[test]
+fn ssh_incremental_reuses_worktree_preserves_mtimes_and_cleans_untracked() {
+    let env = Env::macos();
+    env.write("offload.toml", "image = \"base/widget:main\"\ncache_paths = [\"target\"]\n");
+
+    // Run 1: create cached output + ignored remote-only file, and stamp a known old mtime on a.txt.
+    let r1 = env.run_macos(
+        &[],
+        &[],
+        &[
+            "sh",
+            "-c",
+            "mkdir -p target && echo v1 > target/out.o && echo junk > ignored.txt && touch -t 202001010000 a.txt && printf '%s' \"$OFFLOAD_INPLACE\"",
+        ],
+    );
+    assert!(r1.status.success(), "{}", stderr(&r1));
+    assert_eq!(String::from_utf8_lossy(&r1.stdout), "1");
+    // Cached path must not be bundled back into the local worktree even though target/ is not in .gitignore.
+    assert!(!env.repo().join("target").exists());
+
+    // Edit b.txt locally; leave a.txt untouched.
+    env.write("b.txt", "two-updated\n");
+
+    // Run 2: cached target/out.o survives, ignored.txt is cleaned, a.txt mtime is preserved, b.txt is updated.
+    let r2 = env.run_macos(
+        &[],
+        &[],
+        &[
+            "sh",
+            "-c",
+            "test -f target/out.o && ! test -e ignored.txt && printf '%s|%s|%s' \"$(cat target/out.o)\" \"$(date -r a.txt +%Y)\" \"$(cat b.txt)\"",
+        ],
+    );
+    assert!(r2.status.success(), "{}", stderr(&r2));
+    assert_eq!(String::from_utf8_lossy(&r2.stdout), "v1|2020|two-updated");
+
+    // Run 3 with --no-cache: runs in a fresh directory without target/out.o.
+    let r3 = env.run_macos(
+        &["--no-cache"],
+        &[],
+        &["sh", "-c", "! test -e target/out.o && printf '%s' \"${OFFLOAD_INPLACE:-0}\""],
+    );
+    assert!(r3.status.success(), "{}", stderr(&r3));
+    assert_eq!(String::from_utf8_lossy(&r3.stdout), "0");
+}
+
+#[test]
+fn ssh_incremental_concurrent_falls_back_to_cow_clone() {
+    let env = Env::macos();
+    env.write("offload.toml", "image = \"base/widget:main\"\ncache_paths = [\"target\"]\n");
+
+    // Seed the persistent worktree cache.
+    let seed = env.run_macos(&[], &[], &["sh", "-c", "mkdir -p target && echo seeded > target/cache.o"]);
+    assert!(seed.status.success(), "{}", stderr(&seed));
+
+    let gate = env.dir.join("ssh-lock-gate");
+    assert!(Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let ready = env.dir.join("ssh-lock-ready");
+
+    // Start Run A holding the worktree lock in place.
+    let run_a = env
+        .command_with(
+            "run",
+            &["--os", "macos"],
+            &[],
+            &[
+                "sh",
+                "-c",
+                &format!(
+                    "touch {} && read -r _ < {} && printf '%s' \"$OFFLOAD_INPLACE\"",
+                    ready.display(),
+                    gate.display()
+                ),
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "Run A never acquired worktree lock");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Run B arrives concurrently: must fall back to a cloned one-shot dir with seeded cache.
+    let run_b = env.run_macos(
+        &[],
+        &[],
+        &[
+            "sh",
+            "-c",
+            "printf '%s|%s' \"${OFFLOAD_INPLACE:-0}\" \"$(cat target/cache.o)\" && echo from-b > target/cache.o",
+        ],
+    );
+    assert!(run_b.status.success(), "{}", stderr(&run_b));
+    assert_eq!(String::from_utf8_lossy(&run_b.stdout), "0|seeded");
+
+    // Release Run A and confirm it ran in place and released the lock.
+    std::fs::write(&gate, "go\n").unwrap();
+    let out_a = run_a.wait_with_output().unwrap();
+    assert!(out_a.status.success(), "{}", stderr(&out_a));
+    assert_eq!(String::from_utf8_lossy(&out_a.stdout), "1");
+
+    // Run C after Run A completes re-acquires in-place mode with the original worktree cache intact.
+    let run_c =
+        env.run_macos(&[], &[], &["sh", "-c", "printf '%s|%s' \"${OFFLOAD_INPLACE:-0}\" \"$(cat target/cache.o)\""]);
+    assert!(run_c.status.success(), "{}", stderr(&run_c));
+    assert_eq!(String::from_utf8_lossy(&run_c.stdout), "1|seeded");
+}
+
+#[test]
+fn kube_host_path_cache_and_soft_node_affinity() {
+    let env = Env::new();
+    let cache_root = env.dir.join("node-cache");
+    env.write_config(&format!("registry = \"reg.example\"\ncache_host_path = {:?}\n", cache_root));
+    env.write("offload.toml", "image = \"base/widget:main\"\ncache_paths = [\"target\"]\n");
+
+    // Run 1 on node-a: no preferred hostname affinity yet; creates target/built.rlib.
+    let r1 = env
+        .command_with(
+            "run",
+            &[],
+            &[("FAKE_NODE_NAME", "node-a")],
+            &["sh", "-c", "mkdir -p target && echo build-1 > target/built.rlib"],
+        )
+        .output()
+        .unwrap();
+    assert!(r1.status.success(), "{}", stderr(&r1));
+    let job1: Value = serde_json::from_str(&std::fs::read_to_string(env.state().join("job.json")).unwrap()).unwrap();
+    let pod1 = &job1["spec"]["template"]["spec"];
+    let host_path = pod1["volumes"][0]["hostPath"]["path"].as_str().unwrap();
+    assert!(host_path.starts_with(&format!("{}/widget-", cache_root.display())), "got {host_path}");
+    assert!(pod1["affinity"]["nodeAffinity"].get("preferredDuringSchedulingIgnoredDuringExecution").is_none());
+    assert!(!env.repo().join("target").exists());
+
+    // Run 2: sets soft node affinity to node-a, sees build-1, updates to build-2, and exits non-zero (still saved).
+    let r2 = env
+        .command_with(
+            "run",
+            &[],
+            &[("FAKE_NODE_NAME", "node-a")],
+            &["sh", "-c", "cat target/built.rlib && echo build-2 > target/built.rlib && exit 1"],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(r2.status.code(), Some(1), "{}", stderr(&r2));
+    assert_eq!(String::from_utf8_lossy(&r2.stdout).trim(), "build-1");
+    let job2: Value = serde_json::from_str(&std::fs::read_to_string(env.state().join("job.json")).unwrap()).unwrap();
+    let prefs =
+        job2["spec"]["template"]["spec"]["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
+            .as_array()
+            .unwrap();
+    assert_eq!(
+        prefs[0]["preference"]["matchFields"][0],
+        json!({"key": "metadata.name", "operator": "In", "values": ["node-a"]})
+    );
+
+    // Run 3: sees build-2 saved from the failed command.
+    let r3 =
+        env.command_with("run", &[], &[("FAKE_NODE_NAME", "node-a")], &["cat", "target/built.rlib"]).output().unwrap();
+    assert!(r3.status.success(), "{}", stderr(&r3));
+    assert_eq!(String::from_utf8_lossy(&r3.stdout).trim(), "build-2");
+
+    // Run 4 with --no-cache: no hostPath volume mounted and no cached file restored.
+    let r4 = env
+        .command_with(
+            "run",
+            &["--no-cache"],
+            &[("FAKE_NODE_NAME", "node-a")],
+            &["sh", "-c", "! test -e target/built.rlib"],
+        )
+        .output()
+        .unwrap();
+    assert!(r4.status.success(), "{}", stderr(&r4));
+    let job4: Value = serde_json::from_str(&std::fs::read_to_string(env.state().join("job.json")).unwrap()).unwrap();
+    assert!(job4["spec"]["template"]["spec"].get("volumes").is_none());
+}

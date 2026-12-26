@@ -60,3 +60,14 @@ For Rust builds, use the same toolchain, build settings and checkout path when p
 Linux jobs use `/home/runner/_work/<repo>/<repo>` so CI can build at a matching path. A fresh checkout gives
 files new modification times. Cargo's checksum-based freshness checks can help reuse unchanged inputs, but
 build scripts that watch files by modification time may still rerun.
+
+Repositories can also declare `cache_paths` in `offload.toml` (for example `cache_paths = ["target"]`) for
+worktree-private incremental reuse between runs (bypassed with `--no-cache`):
+
+- **SSH:** Each worktree keeps a locked persistent checkout under `$HOME/<dir>/worktrees/<key>`. Unchanged tracked
+  files keep their modification times, untracked files outside `cache_paths` are cleaned before each run, and a
+  concurrent run in the same worktree falls back to a copy-on-write clone (`cp -c` on macOS, `cp --reflink=auto`
+  on Linux) in its own job directory.
+- **Kubernetes:** When `cache_host_path` is configured on the destination, pods mount that node-local directory,
+  restore and save `cache_paths` per worktree, and use soft node affinity toward the node recorded from the
+  worktree's previous run.
