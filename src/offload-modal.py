@@ -15,6 +15,11 @@ from modal.exception import NotFoundError
 BASES = "offload-bases"
 
 
+async def doctor(a):
+    await modal.App.lookup.aio(a.app, create_if_missing=False, environment_name=a.env)
+    return 0
+
+
 async def create(a):
     app = await modal.App.lookup.aio(a.app, create_if_missing=True, environment_name=a.env)
 
@@ -118,6 +123,7 @@ def main():
     p.add_argument("--app", required=True)
     p.add_argument("--env")
     sub = p.add_subparsers(dest="verb", required=True)
+    sub.add_parser("doctor")
     c = sub.add_parser("create")
     c.add_argument("--name", required=True)
     c.add_argument("--image", required=True)
@@ -144,7 +150,7 @@ def main():
     a = p.parse_args()
     if a.verb == "exec" and a.args[:1] == ["--"]:
         a.args = a.args[1:]
-    verbs = {"create": create, "exec": exec_, "terminate": terminate, "terminate-id": terminate_id,
+    verbs = {"doctor": doctor, "create": create, "exec": exec_, "terminate": terminate, "terminate-id": terminate_id,
              "snapshot": snapshot, "base-get": base_get, "base-put": base_put}
     try:
         sys.exit(asyncio.run(verbs[a.verb](a)))

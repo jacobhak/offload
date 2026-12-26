@@ -7,6 +7,10 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+fn ssh_binary() -> String {
+    std::env::var("OFFLOAD_SSH").ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "ssh".into())
+}
+
 /// A host reached over ssh (`$OFFLOAD_SSH` replaces `ssh` in tests). A job is a directory `$HOME/<dir>/<name>` holding
 /// `env` (sourced before every command), `work` (the checkout) and `pids` (one process group id per running command).
 #[derive(Debug, Clone)]
@@ -23,7 +27,7 @@ pub struct Ssh {
 
 impl Ssh {
     pub fn new(config: &SshConfig, os: Os, arch: Option<&'static str>, limited: bool) -> Ssh {
-        let bin = std::env::var("OFFLOAD_SSH").ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "ssh".into());
+        let bin = ssh_binary();
         Ssh {
             bin,
             host: config.host.clone(),
@@ -34,6 +38,39 @@ impl Ssh {
             arch,
             limited,
         }
+    }
+
+    pub(crate) fn doctor_command(config: &SshConfig) -> Command {
+        let mut cmd = Command::new(ssh_binary());
+        cmd.args([
+            "-T",
+            "-a",
+            "-x",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "UpdateHostKeys=no",
+            "-o",
+            "CheckHostIP=no",
+            "-o",
+            "AddKeysToAgent=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "PermitLocalCommand=no",
+            "-o",
+            "Tunnel=no",
+            "-o",
+            "ForkAfterAuthentication=no",
+            "--",
+            &config.host,
+            "exec bash -c 'command -v git >/dev/null && command -v tar >/dev/null && uname -sm'",
+        ]);
+        cmd
     }
 
     pub fn wrapper(&self) -> &[String] {

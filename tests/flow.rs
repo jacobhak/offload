@@ -158,7 +158,7 @@ impl Env {
         cmd
     }
 
-    fn command_with(&self, sub: &str, flags: &[&str], envs: &[(&str, &str)], args: &[&str]) -> Command {
+    fn fake_cli(&self) -> Command {
         let mut cmd = self.cli();
         cmd.current_dir(self.repo())
             .env("KUBECTL", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-kubectl"))
@@ -166,11 +166,13 @@ impl Env {
             .env("OFFLOAD_MODAL", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-modal"))
             .env("FAKE_MODAL_DIR", self.modal_dir())
             .env("OFFLOAD_SSH", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-ssh"))
-            .env("FAKE_SSH_DIR", self.ssh_dir())
-            .arg(sub)
-            .args(flags)
-            .arg("--")
-            .args(args);
+            .env("FAKE_SSH_DIR", self.ssh_dir());
+        cmd
+    }
+
+    fn command_with(&self, sub: &str, flags: &[&str], envs: &[(&str, &str)], args: &[&str]) -> Command {
+        let mut cmd = self.fake_cli();
+        cmd.arg(sub).args(flags).arg("--").args(args);
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -294,6 +296,189 @@ fn stdout(o: &Output) -> String {
 
 fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn doctor(cmd: &mut Command, ok: bool) -> Value {
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(i32::from(!ok)), "{}{}", stdout(&out), stderr(&out));
+    assert!(out.stderr.is_empty(), "{}", stderr(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["version"], 1);
+    assert_eq!(report["ok"], ok);
+    report
+}
+
+fn doctor_check<'a>(report: &'a Value, id: &str) -> &'a Value {
+    report["checks"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("{id}: {report}"))
+}
+
+#[test]
+fn doctor_checks_the_linked_worktree_without_invoking_policy_or_backends() {
+    let env = Env::new();
+    let linked = env.dir.join("linked");
+    env.git(&env.repo(), &["worktree", "add", "--detach", linked.to_str().unwrap()]);
+    let marker = env.dir.join("policy-ran");
+    let program = env.policy_program(&format!("touch '{}'", marker.display()));
+    env.write_config(&format!("{}[policy]\nautomatic = true\nprogram = {program:?}\n", env.limited_config("ssh")));
+    let report = doctor(
+        env.fake_cli().current_dir(linked).args([
+            "doctor",
+            "--destination",
+            "build",
+            "--os",
+            "linux",
+            "--arch",
+            "x86_64",
+        ]),
+        true,
+    );
+    assert_eq!(report["destination"], json!({"name":"build", "backend":"ssh", "os":"linux", "arch":["amd64"]}));
+    for id in ["user_config", "policy", "repo_config", "repo_grant", "backend_tool", "state_permissions"] {
+        assert_eq!(doctor_check(&report, id)["status"], "ok");
+    }
+    assert_eq!(doctor_check(&report, "connectivity")["code"], "not_requested");
+    assert!(!marker.exists());
+    assert!(!env.ssh_dir().exists());
+    assert!(!env.dir.join("xdg-state").exists());
+    assert!(!env.dir.join("cache").exists());
+    assert!(env.refs().is_empty());
+}
+
+#[test]
+fn doctor_reports_missing_and_invalid_configuration_without_values() {
+    let env = Env::new();
+    let report = doctor(env.fake_cli().env("XDG_CONFIG_HOME", env.dir.join("missing")).arg("doctor"), false);
+    assert_eq!(doctor_check(&report, "user_config")["code"], "missing_user_config");
+    assert_eq!(doctor_check(&report, "repo_config")["status"], "ok");
+    env.write_config("backend = 'private-user-config-value'\n");
+    env.write("offload.toml", "image = 'private-repo-config-value'\narch = ['private-repo-arch']\n");
+    let report = doctor(env.fake_cli().args(["doctor", "--connect"]), false);
+    assert_eq!(doctor_check(&report, "user_config")["code"], "invalid_user_config");
+    assert_eq!(doctor_check(&report, "repo_config")["code"], "invalid_repo_config");
+    assert_eq!(doctor_check(&report, "connectivity")["code"], "local_checks_failed");
+    assert!(!report.to_string().contains("private-"));
+    assert!(!env.state().join("calls").exists());
+}
+
+#[test]
+fn doctor_requires_git_origin_and_checks_for_backend_tools() {
+    let env = Env::new();
+    env.git(&env.repo(), &["remote", "remove", "origin"]);
+    let report = doctor(env.fake_cli().env("KUBECTL", env.dir.join("no-kubectl")).arg("doctor"), false);
+    assert_eq!(doctor_check(&report, "origin")["code"], "origin_required");
+    assert_eq!(doctor_check(&report, "backend_tool")["code"], "missing_kubectl");
+    assert_eq!(doctor_check(&report, "kubeconfig")["code"], "kubeconfig_unreadable");
+    let report = doctor(env.fake_cli().current_dir(&env.dir).arg("doctor"), false);
+    assert_eq!(doctor_check(&report, "repository")["code"], "git_worktree_required");
+}
+
+#[test]
+fn doctor_never_routes_or_connects_without_an_eligible_destination() {
+    let env = Env::new();
+    env.write_config("[destinations.build.ssh]\nhost = 'worker'\nos = 'linux'\narch = 'arm64'\n");
+    let report = doctor(env.fake_cli().args(["doctor", "--connect"]), false);
+    assert_eq!(doctor_check(&report, "destination")["code"], "destination_required");
+    let report = doctor(env.fake_cli().args(["doctor", "--destination", "build", "--connect"]), false);
+    assert_eq!(doctor_check(&report, "repo_grant")["code"], "repo_not_allowed");
+    assert_eq!(doctor_check(&report, "request")["code"], "platform_mismatch");
+    assert_eq!(doctor_check(&report, "connectivity")["code"], "local_checks_failed");
+    assert!(!env.ssh_dir().exists());
+    env.write_config(&env.limited_config("ssh"));
+    let report = doctor(env.fake_cli().args(["doctor", "--destination", "build", "--os", "macos"]), false);
+    assert_eq!(doctor_check(&report, "destination")["code"], "os_mismatch");
+}
+
+#[test]
+fn doctor_checks_limits_and_private_state_permissions_without_touching_the_database() {
+    let env = Env::new();
+    env.write_config(&env.limited_config("ssh"));
+    env.write("offload.toml", "[resources]\ncpu = 5.0\n");
+    let database = env.database();
+    let dir = database.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&database, "not a database").unwrap();
+    std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let report = doctor(env.fake_cli().args(["doctor", "--destination", "build", "--connect"]), false);
+    assert_eq!(doctor_check(&report, "request")["code"], "resource_limits");
+    assert_eq!(doctor_check(&report, "state_permissions")["code"], "state_unavailable");
+    assert_eq!(std::fs::read_to_string(database).unwrap(), "not a database");
+    assert!(!env.ssh_dir().exists());
+}
+
+#[test]
+fn doctor_kubernetes_probes_only_the_selected_namespace_and_redacts_failures() {
+    let env = Env::new();
+    env.write_config("registry = 'example.com'\ncontext = 'test-context'\nnamespace = 'test-ns'\n");
+    std::fs::write(env.dir.join("cfg/offload/kubeconfig"), "stand-in only").unwrap();
+    let report = doctor(env.fake_cli().args(["doctor", "--connect"]), true);
+    assert_eq!(doctor_check(&report, "connectivity")["status"], "ok");
+    let report = doctor(
+        env.fake_cli()
+            .args(["doctor", "--connect"])
+            .env("FAKE_KUBE_PROBE_RC", "1")
+            .env("FAKE_KUBE_PROBE_STDOUT", "private-probe-stdout")
+            .env("FAKE_KUBE_PROBE_STDERR", "private-probe-stderr"),
+        false,
+    );
+    assert_eq!(doctor_check(&report, "connectivity")["code"], "probe_failed");
+    assert!(!report.to_string().contains("private-probe-"));
+    let report = doctor(
+        env.fake_cli().args(["doctor", "--connect"]).env("FAKE_KUBE_AUTH_PLUGIN", "private-credential-plugin"),
+        false,
+    );
+    assert_eq!(doctor_check(&report, "connectivity")["code"], "kubeconfig_uses_auth_plugin");
+    assert!(!report.to_string().contains("private-credential-plugin"));
+    let calls = std::fs::read_to_string(env.state().join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 5);
+    assert_eq!(env.calls("config"), 3);
+    assert_eq!(calls.lines().filter(|l| *l == "get --raw /api/v1/namespaces/test-ns/pods?limit=1").count(), 2);
+    let options = std::fs::read_to_string(env.state().join("options")).unwrap();
+    assert!(options.lines().all(|l| l.ends_with("--context test-context -n test-ns")));
+    assert!(!env.database().exists());
+}
+
+#[test]
+fn doctor_connectivity_is_bounded_even_when_the_client_stalls() {
+    let env = Env::new();
+    std::fs::write(env.dir.join("cfg/offload/kubeconfig"), "stand-in only").unwrap();
+    let gate = env.fifo("probe-gate");
+    let report = doctor(env.fake_cli().args(["doctor", "--connect"]).env("FAKE_KUBE_PROBE_GATE", gate), false);
+    assert_eq!(doctor_check(&report, "connectivity")["code"], "probe_timed_out");
+    assert_eq!(env.calls("get"), 1);
+}
+
+#[test]
+fn doctor_modal_uses_app_lookup_without_creating_a_sandbox_or_cache() {
+    let env = Env::modal();
+    env.write_config("backend = 'modal'\n[modal]\napp = 'build-app'\nenvironment = 'test-env'\n");
+    let report = doctor(env.fake_cli().arg("doctor"), true);
+    assert_eq!(doctor_check(&report, "connectivity")["status"], "skipped");
+    assert!(!env.modal_dir().exists());
+    let report = doctor(env.fake_cli().args(["doctor", "--connect"]), true);
+    assert_eq!(doctor_check(&report, "connectivity")["status"], "ok");
+    let report = doctor(env.fake_cli().args(["doctor", "--connect"]).env("FAKE_MODAL_PROBE_RC", "1"), false);
+    assert_eq!(doctor_check(&report, "connectivity")["code"], "probe_failed");
+    assert_eq!(env.modal_log("calls").lines().collect::<Vec<_>>(), ["doctor "; 2]);
+    assert_eq!(env.modal_log("options").lines().collect::<Vec<_>>(), ["--app build-app --env test-env"; 2]);
+    assert!(!env.dir.join("cache").exists());
+}
+
+#[test]
+fn doctor_ssh_checks_platform_without_job_directories_or_wrapper() {
+    let env = Env::new();
+    env.write_config(&format!(
+        "{}[destinations.build.ssh]\nhost = 'worker'\nos = 'linux'\narch = 'amd64'\nwrapper = ['not-a-command']\n",
+        env.allow("build")
+    ));
+    let cmd = &mut env.fake_cli();
+    cmd.args(["doctor", "--destination", "build", "--connect"]);
+    let report = doctor(cmd.env("FAKE_SSH_PLATFORM", "Linux x86_64"), true);
+    assert_eq!(doctor_check(&report, "connectivity")["status"], "ok");
+    let report = doctor(cmd.env("FAKE_SSH_PLATFORM", "Linux aarch64"), false);
+    assert_eq!(doctor_check(&report, "connectivity")["code"], "remote_platform_mismatch");
+    assert_eq!(env.ssh_calls(), 2);
+    assert!(env.ssh_jobs().is_empty());
 }
 
 fn phases(run: &Value) -> Vec<&str> {

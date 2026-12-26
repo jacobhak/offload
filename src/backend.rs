@@ -27,20 +27,28 @@ pub enum Backend {
     Ssh(Ssh),
 }
 
-pub(crate) async fn check_platform(mut cmd: Command, os: Os, arch: &str) -> Result<()> {
-    let want_os = match os {
+fn uname_os(os: Os) -> &'static str {
+    match os {
         Os::Linux => "Linux",
         Os::Macos => "Darwin",
-    };
+    }
+}
+
+pub(crate) fn platform_matches(platform: &str, os: Os, arch: Option<&str>) -> bool {
+    let mut fields = platform.split_whitespace();
+    fields.next() == Some(uname_os(os))
+        && fields.next().and_then(normalize_arch).is_some_and(|got| arch.is_none_or(|want| got == want))
+        && fields.next().is_none()
+}
+
+pub(crate) async fn check_platform(mut cmd: Command, os: Os, arch: &str) -> Result<()> {
     let out = cmd.stdin(Stdio::null()).output().await?;
     if !out.status.success() {
         bail!("cannot check remote platform: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     let platform = String::from_utf8_lossy(&out.stdout);
-    let mut fields = platform.split_whitespace();
-    if fields.next() != Some(want_os) || fields.next().and_then(normalize_arch) != Some(arch) || fields.next().is_some()
-    {
-        bail!("remote platform is {:?}, expected {want_os} {arch}", platform.trim());
+    if !platform_matches(&platform, os, Some(arch)) {
+        bail!("remote platform is {:?}, expected {} {arch}", platform.trim(), uname_os(os));
     }
     Ok(())
 }

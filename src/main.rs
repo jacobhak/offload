@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use offload::artifacts;
 use offload::config::Os;
+use offload::doctor;
 use offload::run::{self, Ctx, Fetch};
 use offload::state::{self, Kind, Report, Tracker};
 use offload::warm;
@@ -46,6 +47,21 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
+    /// Check configuration and prerequisites without starting a job (JSON)
+    Doctor {
+        /// Select a named destination without consulting routing policy
+        #[arg(long, value_name = "NAME")]
+        destination: Option<String>,
+        /// Require an OS (legacy configuration defaults to Linux)
+        #[arg(long, value_enum)]
+        os: Option<Os>,
+        /// Require an architecture (amd64 or arm64)
+        #[arg(long, value_name = "ARCH")]
+        arch: Option<String>,
+        /// Also run a read-only connectivity probe against the selected backend
+        #[arg(long)]
+        connect: bool,
+    },
     /// List active local runs and their phases (JSON)
     Ps,
     /// List completed local runs and their phase timings (JSON)
@@ -89,6 +105,9 @@ async fn execute(cmd: Cmd) -> anyhow::Result<i32> {
     let (kind, command, json) = match &cmd {
         Cmd::Run { command, json, .. } => (Kind::Run, command, *json),
         Cmd::Warm { command, .. } => (Kind::Warm, command, false),
+        Cmd::Doctor { destination, os, arch, connect } => {
+            return doctor::check(destination.as_deref(), *os, arch.as_deref(), *connect).await;
+        }
         Cmd::Ps => return Report::Ps.print().map(|()| 0),
         Cmd::History => return Report::History.print().map(|()| 0),
         Cmd::Fleet => return Report::Fleet.print().map(|()| 0),

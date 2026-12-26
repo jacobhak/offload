@@ -355,6 +355,39 @@ base. The worktree must be clean. Snapshots are kept for 30 days. A later job st
 on a schedule. Restrict publication to trusted code and trusted commands. `warm` checks for a clean worktree,
 not which branch you're on. Anyone who can publish a base can affect later builds that reuse it.
 
+## Diagnose setup
+
+Run `offload doctor` from a Git worktree to check setup without starting a job:
+
+```sh
+offload doctor --destination build-pool --os linux --arch amd64
+offload doctor --destination build-pool --connect
+```
+
+Named fleets require `--destination`, even when `run` uses automatic routing. In legacy configuration, omit
+`--destination` and use `--os macos` for SSH or the default Linux backend. Doctor checks the user and repository
+config, Git origin, repository grants, platform and resource compatibility, and local backend tools. For limited
+runs it also checks the state path's filesystem permissions without opening or creating the database.
+
+Doctor prints one JSON object with `version` (currently `1`), `ok`, `destination` (the selected `name`, `backend`,
+`os` and resolved `arch`, or `null` if not selected), and `checks`. Each check has an `id` and `status` (`ok`, `error`
+or `skipped`). Errors and skips include a machine-readable `code`; file contents, credentials and subprocess output
+are not included. Checks that need a successful prerequisite may be absent, and `arch` is `null` if unresolved.
+Exit status is `0` if the checks pass and `1` if any fails.
+
+Without `--connect`, no backend is contacted. If the local checks pass, `--connect` allows a five-second probe
+of only the selected destination:
+
+- **Kubernetes:** requests a page of pods in the configured namespace. Kubeconfig exec and auth-provider plugins
+  are not run; a config that needs one cannot be probed.
+- **Modal:** looks up the configured app without creating it. The app must already exist, and `python3` must have
+  the Modal SDK installed. Doctor does not use uv to install the SDK or write the helper to the cache.
+- **SSH:** requires a known host key and checks non-interactive login, bash, git, tar, and the machine's platform.
+  Use trusted SSH configuration and login scripts, as for `run`. Offload does not run the configured job wrapper.
+
+Doctor does not invoke routing policy, send the worktree, provision resources, reserve slots, or create jobs.
+Passing is not proof of job-creation permissions, capacity, image availability, or repository-specific build tools.
+
 ## Live run events
 
 Pass `--json` before `--` to read a run as JSON Lines instead of raw command output:
