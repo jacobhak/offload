@@ -1,0 +1,64 @@
+name: dev-image
+on:
+  pull_request:
+    paths: [rust-toolchain.toml, .github/Dockerfile, .github/workflows/dev-image.yml]
+  push:
+    branches: [master]
+    paths: [rust-toolchain.toml, .github/Dockerfile, .github/workflows/dev-image.yml]
+permissions:
+  contents: read
+env:
+  IMAGE: ghcr.io/${{ github.repository }}-dev
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          docker build -f .github/Dockerfile -t offload-dev \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+      - name: Check the pinned toolchain offline
+        run: |
+          docker run --rm --network none -v "$PWD/rust-toolchain.toml:/tmp/pin:ro" offload-dev sh -ec '
+            mkdir -p /home/runner/_work/offload/offload
+            cd /home/runner/_work/offload/offload
+            cp /tmp/pin rust-toolchain.toml
+            rustup toolchain install
+            cargo fmt --version
+            cargo clippy --version
+            echo "fn main() {}" | rustc - -o smoke
+            ./smoke'
+      - if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tag="$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
+          docker tag offload-dev "$tag"
+          docker push "$tag"
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:master" "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
