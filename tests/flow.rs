@@ -2959,3 +2959,125 @@ async fn a_repository_without_commits_snapshots_as_a_root_commit() {
     assert_eq!(env.git(&fresh, &["ls-tree", "-r", "--name-only", &snap.commit]), "f.txt");
     assert_eq!(env.git(&fresh, &["rev-list", "--count", &snap.commit]), "1");
 }
+
+#[test]
+fn kube_port_forwarding_binds_fixed_and_ephemeral_ports_and_emits_json_events() {
+    let env = Env::new();
+    let out = env.run_with(&["--json", "--port", "3000", "--port", "0:4000"], &["true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let events: Vec<Value> = stdout(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let ports: Vec<&Value> = events.iter().filter(|e| e["event"] == "port").collect();
+    assert_eq!(ports.len(), 2, "{events:?}");
+    assert_eq!(ports[0]["local_host"], "127.0.0.1");
+    assert_eq!(ports[0]["local_port"], 3000);
+    assert_eq!(ports[0]["remote_port"], 3000);
+    assert_eq!(ports[1]["local_host"], "127.0.0.1");
+    assert_eq!(ports[1]["local_port"], 41001);
+    assert_eq!(ports[1]["remote_port"], 4000);
+    assert!(stderr(&out).contains("offload: forwarding 127.0.0.1:3000 -> 3000"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("offload: forwarding 127.0.0.1:41001 -> 4000"), "{}", stderr(&out));
+    let forwards = std::fs::read_to_string(env.state().join("port_forwards")).unwrap_or_default();
+    assert!(forwards.contains("--address 127.0.0.1 pod/"), "{forwards}");
+    assert!(forwards.contains("3000:3000 0:4000"), "{forwards}");
+}
+
+#[test]
+fn ssh_port_forwarding_passes_local_tunnels_and_emits_events() {
+    let env = Env::macos();
+    let out = env.run_macos(&["--json", "--port", "8080:3000", "--port", "0:4000"], &[], &["true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let events: Vec<Value> = stdout(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let ports: Vec<&Value> = events.iter().filter(|e| e["event"] == "port").collect();
+    assert_eq!(ports.len(), 2, "{events:?}");
+    assert_eq!(ports[0]["local_port"], 8080);
+    assert_eq!(ports[0]["remote_port"], 3000);
+    let ephemeral = ports[1]["local_port"].as_u64().unwrap();
+    assert!(ephemeral > 0 && ephemeral != 8080, "expected distinct ephemeral port: {ephemeral}");
+    assert_eq!(ports[1]["remote_port"], 4000);
+    let forwards = std::fs::read_to_string(env.ssh_dir().join("forwards")).unwrap_or_default();
+    assert!(forwards.contains("127.0.0.1:8080:127.0.0.1:3000"), "{forwards}");
+    assert!(forwards.contains(&format!("127.0.0.1:{ephemeral}:127.0.0.1:4000")), "{forwards}");
+}
+
+#[test]
+fn modal_port_forwarding_exposes_encrypted_ports_and_bridges_locally() {
+    let env = Env::modal();
+    let out = env.run_with(&["--json", "--port", "8080:3000", "--port", ":4000"], &["true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let creates = env.modal_log("creates");
+    assert!(creates.contains("--port 3000 --port 4000"), "{creates}");
+    let forwards = env.modal_log("forwards");
+    assert!(forwards.contains("sb-fake 8080:3000 0:4000"), "{forwards}");
+    let events: Vec<Value> = stdout(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let ports: Vec<&Value> = events.iter().filter(|e| e["event"] == "port").collect();
+    assert_eq!(ports.len(), 2, "{events:?}");
+    assert_eq!(ports[0]["local_port"], 8080);
+    assert_eq!(ports[0]["remote_port"], 3000);
+    assert_eq!(ports[1]["local_port"], 42001);
+    assert_eq!(ports[1]["remote_port"], 4000);
+}
+
+#[test]
+fn port_forwarding_rejects_duplicates_and_surfaces_backend_failure() {
+    let env = Env::new();
+    let dup_remote = env.run_with(&["--port", "8080:3000", "--port", "8081:3000"], &["true"]);
+    assert!(!dup_remote.status.success());
+    assert!(stderr(&dup_remote).contains("duplicate remote port 3000"), "{}", stderr(&dup_remote));
+
+    let dup_local = env.run_with(&["--port", "8080:3000", "--port", "8080:4000"], &["true"]);
+    assert!(!dup_local.status.success());
+    assert!(stderr(&dup_local).contains("duplicate local port 8080"), "{}", stderr(&dup_local));
+
+    let failed =
+        env.command_with("run", &["--port", "3000"], &[("FAKE_FORWARD_FAIL", "1")], &["true"]).output().unwrap();
+    assert!(!failed.status.success());
+    assert!(stderr(&failed).contains("cannot forward ports to pod"), "{}", stderr(&failed));
+    assert!(stderr(&failed).contains("forbidden"), "{}", stderr(&failed));
+
+    let gate = env.dir.join("forward-drop-gate");
+    let mkfifo = Command::new("mkfifo").arg(&gate).status().unwrap();
+    assert!(mkfifo.success());
+    let mut dropped_child = env
+        .command_with(
+            "run",
+            &["--port", "3000"],
+            &[("FAKE_FORWARD_EXIT_AFTER_READY", "1")],
+            &["sh", "-c", &format!("read -r _ < {}", gate.display())],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err_lines = BufReader::new(dropped_child.stderr.take().unwrap()).lines();
+    let mut seen = String::new();
+    for line in err_lines.by_ref() {
+        let line = line.unwrap();
+        seen.push_str(&line);
+        seen.push('\n');
+        if line.contains("offload: port forwarding stopped unexpectedly") {
+            std::fs::write(&gate, "go\n").unwrap();
+            break;
+        }
+    }
+    for line in err_lines {
+        seen.push_str(&line.unwrap());
+        seen.push('\n');
+    }
+    let status = dropped_child.wait().unwrap();
+    assert!(status.success(), "{seen}");
+    assert!(seen.contains("offload: port forwarding stopped unexpectedly"), "{seen}");
+    assert!(seen.contains("lost connection to pod"), "{seen}");
+
+    let ssh_env = Env::macos();
+    let ssh_fail = ssh_env.run_macos(&["--port", "3000"], &[("FAKE_FORWARD_FAIL", "1")], &["true"]);
+    assert!(!ssh_fail.status.success());
+    assert!(stderr(&ssh_fail).contains("cannot forward ports over ssh"), "{}", stderr(&ssh_fail));
+    assert!(stderr(&ssh_fail).contains("cannot listen to port"), "{}", stderr(&ssh_fail));
+
+    let modal_env = Env::modal();
+    let modal_fail =
+        modal_env.command_with("run", &["--port", "3000"], &[("FAKE_FORWARD_FAIL", "1")], &["true"]).output().unwrap();
+    assert!(!modal_fail.status.success());
+    assert!(stderr(&modal_fail).contains("cannot forward ports to sandbox"), "{}", stderr(&modal_fail));
+    assert!(stderr(&modal_fail).contains("sandbox has no tunnel for port"), "{}", stderr(&modal_fail));
+}

@@ -24,6 +24,11 @@ pub(crate) enum Event<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<&'a str>,
     },
+    Port {
+        local_host: &'static str,
+        local_port: u16,
+        remote_port: u16,
+    },
     Finished {
         outcome: &'static str,
         exit_code: i32,

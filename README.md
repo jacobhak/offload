@@ -26,6 +26,7 @@ The command runs in a fresh checkout. Output streams back as it runs, and you ge
 If a command like `cargo fmt` changes source files, offload applies the changes to your worktree. If you edited
 any of those files in the meantime, offload keeps the whole result [for inspection](docs/runs.md#when-a-run-does-not-apply)
 instead. To bring back ignored build output, use [`--fetch`](docs/runs.md#fetching-build-output-and-choosing-an-architecture).
+To reach a dev server or API running inside a job from `127.0.0.1`, use [`--port`](docs/runs.md#forwarding-ports).
 
 Starting a job and transferring the checkout take time. A short command may be faster on the development machine.
 See [how it works](DESIGN.md) and read the [security notes](#security) before sending a repository.
@@ -37,7 +38,7 @@ and binaries for macOS on Apple Silicon. With the [GitHub CLI](https://cli.githu
 `gh attestation`):
 
 ```sh
-tag=v0.1.2
+tag=v0.2.0
 name=offload-$tag-x86_64-unknown-linux-musl  # or aarch64-unknown-linux-musl, aarch64-apple-darwin
 gh release download "$tag" -R jacobhak/offload -p "$name.tar.gz" -p SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
@@ -116,7 +117,7 @@ This is an early-stage tool. CI tests the three backends with stand-ins, not liv
 - **Limit what jobs can access.** Build scripts and dependencies run with the job's permissions. Keep credentials
   out of images, snapshots and build accounts. SSH jobs share the remote user's permissions and are not sandboxes.
 - **Check Kubernetes isolation.** offload disables automatic service account token mounting in its build pods.
-  The client can create Jobs and execute commands in pods in the build namespace. Use a dedicated namespace.
+  The client can create Jobs, execute commands and forward ports to pods in the build namespace. Use a dedicated namespace.
   The example policy requires a network plugin that enforces NetworkPolicy. It selects `app: offload` pods,
   permits DNS to `kube-system` and allows outbound IPv4 traffic outside the three RFC 1918 ranges. It does not
   block all internal services or link-local metadata endpoints. Check routing and other policies before use.

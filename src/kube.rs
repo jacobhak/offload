@@ -1,9 +1,13 @@
+use crate::port::{
+    FORWARD_TIMEOUT, PortForwarder, PortSpec, capture_stderr, drain_pipe, parse_kubectl_line, stderr_text,
+    wait_for_bindings,
+};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 const POLL: Duration = Duration::from_secs(1);
@@ -123,6 +127,48 @@ impl Kube {
         }
         cmd.arg(pod).arg("--").args(args);
         cmd
+    }
+
+    /// Starts `kubectl port-forward` to `pod` on `127.0.0.1` and waits until every port is bound.
+    pub async fn forward(&self, pod: &str, ports: &[PortSpec]) -> Result<PortForwarder> {
+        let mut args = vec!["port-forward".to_string(), "--address".into(), "127.0.0.1".into(), format!("pod/{pod}")];
+        args.extend(ports.iter().map(PortSpec::to_string));
+        let mut child = self
+            .command(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("cannot run {}", self.bin))?;
+        let mut stdout = BufReader::new(child.stdout.take().context("no stdout")?);
+        let (stderr, stderr_drain) = capture_stderr(child.stderr.take().context("no stderr")?);
+        let bound = match tokio::time::timeout(
+            FORWARD_TIMEOUT,
+            wait_for_bindings(&mut stdout, ports.len(), parse_kubectl_line),
+        )
+        .await
+        {
+            Ok(Ok(bound)) => bound,
+            Ok(Err(e)) => {
+                let _ = child.wait().await;
+                let _ = stderr_drain.await;
+                let err = stderr_text(&stderr);
+                if err.is_empty() {
+                    bail!("cannot forward ports to pod {pod}: {e}");
+                }
+                bail!("cannot forward ports to pod {pod}: {err}");
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = stderr_drain.await;
+                let err = stderr_text(&stderr);
+                if err.is_empty() {
+                    bail!("timed out waiting for kubectl port-forward on pod {pod}");
+                }
+                bail!("timed out waiting for kubectl port-forward on pod {pod}: {err}");
+            }
+        };
+        Ok(PortForwarder::new(bound, child, None, stderr, drain_pipe(stdout), stderr_drain))
     }
 }
 

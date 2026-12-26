@@ -6,6 +6,7 @@ use crate::git::{self, Applied, Snapshot};
 use crate::job;
 use crate::kube::PodWait;
 use crate::policy::{Decision, Evaluator, INTERVAL, RouteAction, Sample, Stage, Waits};
+use crate::port::{PortSpec, validate_ports};
 use crate::state::{Completion, Outcome, Phase, Tracker};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -244,6 +245,7 @@ exec tar -cf - -- "$path"
 }
 
 /// Runs `command` in a Job, copies back requested artifacts, and returns its exit status.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     cwd: &Path,
     destination: Option<&str>,
@@ -251,12 +253,14 @@ pub async fn run(
     arch: Option<&str>,
     command: Vec<String>,
     fetch: Fetch,
+    ports: Vec<PortSpec>,
     track: &Tracker,
 ) -> Result<Completion> {
+    validate_ports(&ports)?;
     let user = User::load()?;
     let live = Mutex::new(Live::default());
     let fetch = fetch.validate()?;
-    let work = RunWork { command: &command, fetch: &fetch, live: &live, track };
+    let work = RunWork { command: &command, fetch: &fetch, ports: &ports, live: &live, track };
     match user {
         User::Fleet { destinations, policy: Some(policy) } if destination.is_none() && policy.automatic => {
             let root = git::toplevel(cwd).await?;
@@ -481,6 +485,7 @@ impl From<Completion> for RouteStep {
 struct RunWork<'a> {
     command: &'a [String],
     fetch: &'a Fetch,
+    ports: &'a [PortSpec],
     live: &'a Mutex<Live>,
     track: &'a Tracker,
 }
@@ -510,6 +515,7 @@ impl RunWork<'_> {
             Some(head) => ctx.backend.find_base(&repo.root, head, &repo.name, &repo.image).await,
             None => None,
         };
+        let remote_ports: Vec<u16> = self.ports.iter().map(|p| p.remote).collect();
         let job = Job {
             name: &name,
             run_id: &snap.id,
@@ -519,6 +525,7 @@ impl RunWork<'_> {
             placement: &repo.placement,
             resources: &repo.resources,
             base: base.as_ref().map(|b| b.1.as_str()),
+            ports: &remote_ports,
         };
         self.track.phase(Phase::Start);
         let target = ctx.start(&job, self.live, self.track).await?;
@@ -543,13 +550,43 @@ impl RunWork<'_> {
 }
 
 async fn attempt(work: &RunWork<'_>, ctx: &Ctx, snap: &Snapshot, started: Started, may_retry: bool) -> Result<Attempt> {
-    let RunWork { command, fetch, live, track } = work;
+    let RunWork { command, fetch, ports, live, track } = work;
     let Started { name, target: pod } = started;
     let repo = &ctx.repo;
     receive(&ctx.backend, &pod, snap, track).await?;
 
+    let mut forwarder = if ports.is_empty() {
+        None
+    } else {
+        let forwarder = ctx.backend.forward(&pod, ports).await?;
+        for b in forwarder.bound() {
+            track.port(b.local, b.remote);
+            eprintln!("offload: forwarding 127.0.0.1:{} -> {}", b.local, b.remote);
+        }
+        Some(forwarder)
+    };
+
     track.phase(Phase::Command);
-    let (code, last) = stream(&ctx.backend, &pod, command, track).await?;
+    let (code, last) = {
+        let cmd = stream(&ctx.backend, &pod, command, track);
+        tokio::pin!(cmd);
+        let mut warned = false;
+        loop {
+            tokio::select! {
+                res = &mut cmd => break res?,
+                msg = async {
+                    match &mut forwarder {
+                        Some(f) if !warned => f.wait_unexpected().await,
+                        _ => std::future::pending().await,
+                    }
+                } => {
+                    warned = true;
+                    eprintln!("offload: port forwarding stopped unexpectedly ({msg})");
+                }
+            }
+        }
+    };
+    drop(forwarder);
     let outcome = if code == 0 {
         Outcome::Succeeded
     } else {

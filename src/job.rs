@@ -122,6 +122,7 @@ mod tests {
             placement: p,
             resources: r,
             base: None,
+            ports: &[],
         })
     }
 

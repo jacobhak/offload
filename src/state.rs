@@ -414,6 +414,10 @@ impl Tracker {
         }
     }
 
+    pub(crate) fn port(&self, local_port: u16, remote_port: u16) {
+        self.emit(Event::Port { local_host: "127.0.0.1", local_port, remote_port });
+    }
+
     fn warn(&self, result: Result<()>) {
         if let Err(e) = result
             && !self.warned.replace(true)

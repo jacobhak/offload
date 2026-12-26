@@ -59,6 +59,25 @@ case $verb in
     [ "$rc" -eq 0 ] || echo "command terminated with exit code $rc" >&2
     exit "$rc"
     ;;
+  forward)
+    echo "$*" >> "$d/forwards"
+    if [ -n "${FAKE_FORWARD_FAIL:-}" ]; then
+      echo 'offload-modal: RuntimeError: sandbox has no tunnel for port' >&2
+      exit 1
+    fi
+    shift # sandbox id
+    i=0
+    for spec in "$@"; do
+      local_port=${spec%%:*}
+      remote_port=${spec#*:}
+      if [ "$local_port" = 0 ]; then
+        local_port=$((42000 + i))
+      fi
+      printf 'FORWARD %s %s\n' "$local_port" "$remote_port"
+      i=$((i + 1))
+    done
+    exec tail -f /dev/null
+    ;;
   terminate)
     echo "$1" >> "$d/terminated"
     ;;

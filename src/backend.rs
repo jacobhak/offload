@@ -1,6 +1,7 @@
 use crate::config::{BackendConfig, Destination, Os, Placement, Resources, normalize_arch};
 use crate::kube::{Kube, PodWait};
 use crate::modal::Modal;
+use crate::port::{PortForwarder, PortSpec};
 use crate::ssh::Ssh;
 use anyhow::{Result, bail};
 use std::path::Path;
@@ -18,6 +19,8 @@ pub struct Job<'a> {
     pub resources: &'a Resources,
     /// A warm base to start from instead of `image`.
     pub base: Option<&'a str>,
+    /// Remote ports to expose at job creation (used by Modal's encrypted_ports).
+    pub ports: &'a [u16],
 }
 
 /// Where jobs run. Methods dispatch on the variant; the futures are not boxed.
@@ -106,6 +109,14 @@ impl Backend {
             Backend::Kube(k) => k.exec(target, stdin, args),
             Backend::Modal(m) => m.exec(target, stdin, args),
             Backend::Ssh(s) => s.exec(target, stdin, args),
+        }
+    }
+
+    pub async fn forward(&self, target: &str, ports: &[PortSpec]) -> Result<PortForwarder> {
+        match self {
+            Backend::Kube(k) => k.forward(target, ports).await,
+            Backend::Modal(m) => m.forward(target, ports).await,
+            Backend::Ssh(s) => s.forward(ports).await,
         }
     }
 
