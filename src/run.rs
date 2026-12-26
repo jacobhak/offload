@@ -1,6 +1,7 @@
 use crate::artifacts::{self, Fetched};
 use crate::backend::{Backend, Job};
 use crate::config::{Destination, Limits, Os, Repo, RepoRequest, User};
+use crate::events::ArtifactStatus;
 use crate::git::{self, Applied, Snapshot};
 use crate::job;
 use crate::kube::PodWait;
@@ -543,7 +544,7 @@ async fn attempt(work: &RunWork<'_>, ctx: &Ctx, snap: &Snapshot, started: Starte
     receive(&ctx.backend, &pod, snap).await?;
 
     track.phase(Phase::Command);
-    let (code, last) = stream(&ctx.backend, &pod, command).await?;
+    let (code, last) = stream(&ctx.backend, &pod, command, track).await?;
     let outcome = if code == 0 {
         Outcome::Succeeded
     } else {
@@ -599,22 +600,35 @@ async fn attempt(work: &RunWork<'_>, ctx: &Ctx, snap: &Snapshot, started: Starte
     for (i, path) in paths.into_iter().enumerate() {
         match fetch_path(&ctx.backend, &pod, snap.dir(), i, path).await {
             Ok(item) => {
-                if let Err(e) = item.install(&repo.root) {
-                    eprintln!("offload: could not copy fetched {path} into the worktree: {e:#}");
-                    fetch_failed = true;
+                match item.install(&repo.root) {
+                    Ok(()) => track.artifact(path, ArtifactStatus::Copied, None),
+                    Err(e) => {
+                        track.artifact(path, ArtifactStatus::CopyFailed, Some(&e));
+                        eprintln!("offload: could not copy fetched {path} into the worktree: {e:#}");
+                        fetch_failed = true;
+                    }
                 }
                 fetched.push(item);
             }
             Err(e) => {
+                track.artifact(path, ArtifactStatus::FetchFailed, Some(&e));
                 eprintln!("offload: could not fetch {path}: {e:#}");
                 fetch_failed = true;
             }
         }
     }
     match artifacts::retain(track.id(), &fetched) {
-        Ok(true) => eprintln!("offload: artifacts retained for run {}", track.id()),
+        Ok(true) => {
+            for item in &fetched {
+                track.artifact(item.path(), ArtifactStatus::Retained, None);
+            }
+            eprintln!("offload: artifacts retained for run {}", track.id());
+        }
         Ok(false) => {}
         Err(e) => {
+            for item in &fetched {
+                track.artifact(item.path(), ArtifactStatus::RetentionFailed, Some(&e));
+            }
             eprintln!("offload: could not retain fetched artifacts: {e:#}");
             fetch_failed = true;
         }
@@ -660,36 +674,63 @@ pub(crate) async fn receive(backend: &Backend, pod: &str, snap: &git::Snapshot) 
     Ok(())
 }
 
-/// Runs the command in the job's checkout. Output goes straight through; the last line the backend wrote to stderr
-/// is kept, because it says whether the command ended or the connection did.
-pub(crate) async fn stream(backend: &Backend, pod: &str, command: &[String]) -> Result<(i32, String)> {
+/// Keeps the last stderr line because it tells whether the command ended or the connection did.
+pub(crate) async fn stream(backend: &Backend, pod: &str, command: &[String], track: &Tracker) -> Result<(i32, String)> {
     let mut args: Vec<String> = ["sh", "-c", RUN_SCRIPT, "sh"].map(String::from).to_vec();
     args.extend(backend.wrapper().iter().chain(command).cloned());
-    let mut child = backend.exec(pod, false, &args).stdin(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let mut child = backend
+        .exec(pod, false, &args)
+        .stdin(Stdio::null())
+        .stdout(if track.json() { Stdio::piped() } else { Stdio::inherit() })
+        .stderr(Stdio::piped())
+        .spawn()?;
     let mut err = child.stderr.take().context("no stderr")?;
-    let mut out = tokio::io::stderr();
-    let (mut buf, mut line, mut last) = ([0u8; 8192], Vec::new(), String::new());
-    loop {
-        let n = err.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n]).await?;
-        out.flush().await?;
-        for &b in &buf[..n] {
-            if b == b'\n' {
-                if !line.is_empty() {
-                    last = String::from_utf8_lossy(&line).into_owned();
+    let stdout = child.stdout.take();
+    let copy_stdout = async {
+        if let Some(mut out) = stdout {
+            let mut buf = [0; 8192];
+            loop {
+                let n = out.read(&mut buf).await?;
+                if n == 0 {
+                    break;
                 }
-                line.clear();
-            } else if line.len() < 4096 {
-                line.push(b);
+                track.output(Some("stdout"), &buf[..n]);
             }
         }
-    }
-    if !line.is_empty() {
-        last = String::from_utf8_lossy(&line).into_owned();
-    }
+        Ok::<(), anyhow::Error>(())
+    };
+    let copy_stderr = async {
+        let mut out = tokio::io::stderr();
+        let (mut buf, mut line, mut last) = ([0u8; 8192], Vec::new(), String::new());
+        loop {
+            let n = err.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            if track.json() {
+                // The backend writes its own diagnostics into the same pipe as the command's stderr.
+                track.output(None, &buf[..n]);
+            } else {
+                out.write_all(&buf[..n]).await?;
+                out.flush().await?;
+            }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    if !line.is_empty() {
+                        last = String::from_utf8_lossy(&line).into_owned();
+                    }
+                    line.clear();
+                } else if line.len() < 4096 {
+                    line.push(b);
+                }
+            }
+        }
+        if !line.is_empty() {
+            last = String::from_utf8_lossy(&line).into_owned();
+        }
+        Ok::<String, anyhow::Error>(last)
+    };
+    let ((), last) = tokio::try_join!(copy_stdout, copy_stderr)?;
     let status = child.wait().await?;
     Ok((status.code().unwrap_or(1), last))
 }

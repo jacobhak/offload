@@ -1,4 +1,5 @@
 use crate::config::User;
+use crate::events::{ArtifactStatus, Event, Events};
 use crate::policy::{RouteAction, Sample};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -66,7 +67,9 @@ pub enum Kind {
     Warm,
 }
 
+#[derive(Clone, Copy)]
 pub enum Phase {
+    Prepare,
     PolicyWait,
     Queued,
     KubernetesQueue,
@@ -85,6 +88,7 @@ pub enum Phase {
 impl Phase {
     fn name(self) -> &'static str {
         match self {
+            Self::Prepare => "prepare",
             Self::PolicyWait => "policy_wait",
             Self::Queued => "queued",
             Self::KubernetesQueue => "kubernetes_queue",
@@ -295,7 +299,7 @@ impl Recording {
                 "INSERT INTO runs (id, kind, executable, started_at_ms) VALUES (?1, ?2, ?3, ?4)",
                 params![id, kind, executable, now],
             )?;
-            tx.execute("INSERT INTO phases VALUES (?1, 0, 'prepare', ?2, NULL)", params![id, now])?;
+            tx.execute("INSERT INTO phases VALUES (?1, 0, ?2, ?3, NULL)", params![id, Phase::Prepare.name(), now])?;
             tx.commit()?;
             Ok(())
         })();
@@ -359,14 +363,18 @@ impl SlotSnapshot {
 /// Run metadata is best effort; admission and remote job markers require durable state.
 pub struct Tracker {
     id: String,
+    events: Option<Events>,
     recording: RefCell<Option<Recording>>,
     warned: Cell<bool>,
 }
 
 impl Tracker {
-    pub fn start(kind: Kind, executable: &str) -> Self {
+    pub fn start(kind: Kind, executable: &str, json: bool) -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let mut track = Self { id, recording: RefCell::new(None), warned: Cell::new(false) };
+        let events = json.then(Events::default);
+        let mut track = Self { id, events, recording: RefCell::new(None), warned: Cell::new(false) };
+        track.emit(Event::Started);
+        track.emit(Event::Phase { phase: Phase::Prepare.name() });
         match Recording::begin(kind, executable, track.id.clone()) {
             Ok(recording) => *track.recording.get_mut() = Some(recording),
             Err(e) => track.warn(Err(e)),
@@ -376,6 +384,29 @@ impl Tracker {
 
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    pub(crate) fn json(&self) -> bool {
+        self.events.is_some()
+    }
+
+    fn emit(&self, event: Event<'_>) {
+        if let Some(events) = &self.events {
+            events.emit(&self.id, event);
+        }
+    }
+
+    pub(crate) fn output(&self, stream: Option<&'static str>, bytes: &[u8]) {
+        if let Some(events) = &self.events {
+            events.output(&self.id, stream, bytes);
+        }
+    }
+
+    pub(crate) fn artifact(&self, path: &str, status: ArtifactStatus, error: Option<&anyhow::Error>) {
+        if let Some(events) = &self.events {
+            let error = error.map(|e| format!("{e:#}"));
+            events.emit(&self.id, Event::Artifact { path, status, error: error.as_deref() });
+        }
     }
 
     fn warn(&self, result: Result<()>) {
@@ -393,6 +424,7 @@ impl Tracker {
     }
 
     pub fn destination(&self, name: &str) {
+        self.emit(Event::Destination { destination: name });
         self.update(|r| {
             r.store.db.execute("UPDATE runs SET destination = ?2 WHERE id = ?1", params![r.id, name])?;
             Ok(())
@@ -418,6 +450,7 @@ impl Tracker {
     }
 
     pub fn phase(&self, phase: Phase) {
+        self.emit(Event::Phase { phase: phase.name() });
         self.update(|r| r.phase(phase));
     }
 
@@ -493,7 +526,14 @@ impl Tracker {
     pub(crate) fn route(&self, sample: &Sample, action: RouteAction, from: Option<&str>) -> Result<()> {
         let record = self.recording.borrow();
         let r = record.as_ref().context("automatic routing requires a working local ledger")?;
-        record_observation(&r.store.db, &r.id, sample, Some((action, from))).context("cannot record routing decision")
+        record_observation(&r.store.db, &r.id, sample, Some((action, from)))
+            .context("cannot record routing decision")?;
+        if matches!(action, RouteAction::Selected | RouteAction::Switched)
+            && let Some(destination) = &sample.result.destination
+        {
+            self.emit(Event::Destination { destination });
+        }
+        Ok(())
     }
 
     pub(crate) fn release(&self) -> Result<()> {
@@ -531,9 +571,21 @@ impl Tracker {
         })
     }
 
-    pub fn finish(&self, completion: Completion) {
+    pub fn finish(&self, result: &Result<Completion>) {
+        let completion = result.as_ref().copied().unwrap_or(Completion { outcome: Outcome::Error, code: 1 });
         if let Some(r) = self.recording.borrow_mut().take() {
             self.warn(r.finish(completion));
+        }
+        if let Some(events) = &self.events {
+            let error = result.as_ref().err().map(|e| format!("{e:#}"));
+            events.emit(
+                &self.id,
+                Event::Finished {
+                    outcome: completion.outcome.name(),
+                    exit_code: completion.code,
+                    error: error.as_deref(),
+                },
+            );
         }
     }
 }

@@ -1,6 +1,7 @@
 pub mod artifacts;
 pub mod backend;
 pub mod config;
+mod events;
 pub mod git;
 pub mod job;
 pub mod kube;

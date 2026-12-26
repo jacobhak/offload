@@ -355,6 +355,37 @@ base. The worktree must be clean. Snapshots are kept for 30 days. A later job st
 on a schedule. Restrict publication to trusted code and trusted commands. `warm` checks for a clean worktree,
 not which branch you're on. Anyone who can publish a base can affect later builds that reuse it.
 
+## Live run events
+
+Pass `--json` before `--` to read a run as JSON Lines instead of raw command output:
+
+```sh
+offload run --json -- cargo test
+```
+
+Stdout contains one JSON object per line, flushed as it happens. Every record has `version` (currently `1`),
+`event`, and `run_id` (the same ID used by `offload history` and `offload artifacts`). The event-specific fields are:
+
+| `event` | Fields |
+| --- | --- |
+| `started` | None. The first record for the run. |
+| `destination` | `destination`: the selected name. Emitted again if automatic routing switches destinations. |
+| `phase` | `phase`: the phase entered, such as `prepare`, `queued`, `command`, `results`, or `cleanup`. Phases can repeat. |
+| `output` | `data`, `encoding` (`utf8` or `hex`), and `stream` when identifiable. |
+| `artifact` | `path` relative to the worktree and `status` (`copied`, `retained`, `fetch_failed`, `copy_failed`, or `retention_failed`). Failures also include `error`. A path can have more than one status; `retained` means it is available through `offload artifacts`. |
+| `finished` | `outcome`, `exit_code`, and `error` if the run returned an error message. The last record. |
+
+`output` contains chunks, not lines. Encode `utf8` data as UTF-8 bytes and decode `hex` data as hexadecimal bytes
+before concatenating chunks from the same pipe to recover the original bytes. `stream: "stdout"` identifies command
+stdout. When `stream` is absent, the chunk can contain command stderr or transport diagnostics. There is no ordering
+across the two pipes. Offload's own diagnostics still go to stderr. Offload does not save the event stream or command
+output; run history and artifact retention still work as before.
+
+The `finished` outcome is `succeeded`, `command_failed`, `connection_lost`, `out_of_memory`, `cancelled`,
+`timed_out`, or `error`. Setup failures after argument parsing also produce a `finished` record, even if no
+destination was selected. The CLI exit status is unchanged. Help and argument errors are not runs. If the process
+is killed before it can finish or stdout is closed, the stream may end without `finished`.
+
 ## Fetching build output and choosing an architecture
 
 Only files git would track come back as changes. A build's output normally sits in an ignored directory (`target/`),
