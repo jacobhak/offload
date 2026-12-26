@@ -1,10 +1,12 @@
 use crate::backend::{Job, check_platform};
 use crate::config::{Os, SshConfig};
+use crate::port::{BoundPort, FORWARD_TIMEOUT, PortForwarder, PortSpec, capture_stderr, drain_pipe, stderr_text};
 use crate::run::quote;
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::TcpListener;
 use std::process::Stdio;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 fn ssh_binary() -> String {
@@ -153,6 +155,96 @@ impl Ssh {
             argv
         );
         self.command(&remote)
+    }
+
+    /// Opens an SSH `-L` tunnel for `ports` on `127.0.0.1` and waits until the connection and listeners are ready.
+    pub async fn forward(&self, ports: &[PortSpec]) -> Result<PortForwarder> {
+        let fixed: BTreeSet<u16> = ports.iter().filter(|p| p.local != 0).map(|p| p.local).collect();
+        let mut listeners = Vec::new();
+        let mut bound = Vec::with_capacity(ports.len());
+        for spec in ports {
+            let local = if spec.local == 0 {
+                // Keep reservations open until all ephemeral ports are chosen so they are distinct and avoid `fixed`.
+                loop {
+                    let listener = TcpListener::bind(("127.0.0.1", 0)).context("cannot allocate local port")?;
+                    let port = listener.local_addr()?.port();
+                    listeners.push(listener);
+                    if !fixed.contains(&port) {
+                        break port;
+                    }
+                }
+            } else {
+                spec.local
+            };
+            bound.push(BoundPort { local, remote: spec.remote });
+        }
+        // OpenSSH cannot inherit pre-bound sockets, so there is a narrow handoff window caught by ExitOnForwardFailure.
+        drop(listeners);
+
+        let mut cmd = Command::new(&self.bin);
+        // Disable ControlPath so a shared master cannot keep -L listeners alive after this child exits.
+        cmd.args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ClearAllForwardings=no",
+            "-o",
+            "ExitOnForwardFailure=yes",
+        ]);
+        for b in &bound {
+            cmd.arg("-L").arg(format!("127.0.0.1:{}:127.0.0.1:{}", b.local, b.remote));
+        }
+        cmd.arg(&self.host)
+            .arg("exec sh -c 'printf \"%s\\n\" OFFLOAD_FORWARD_READY; exec cat >/dev/null'")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().with_context(|| format!("cannot run {}", self.bin))?;
+        let stdin = child.stdin.take().context("no stdin")?;
+        let mut stdout = BufReader::new(child.stdout.take().context("no stdout")?);
+        let (stderr, stderr_drain) = capture_stderr(child.stderr.take().context("no stderr")?);
+        let ready = tokio::time::timeout(FORWARD_TIMEOUT, async {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = stdout.read_line(&mut line).await?;
+                if n == 0 {
+                    bail!("ssh exited before port forwarding was ready");
+                }
+                if line.trim() == "OFFLOAD_FORWARD_READY" {
+                    return Ok(());
+                }
+            }
+        })
+        .await;
+        match ready {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                drop(stdin);
+                let _ = child.wait().await;
+                let _ = stderr_drain.await;
+                let err = stderr_text(&stderr);
+                if err.is_empty() {
+                    bail!("cannot forward ports over ssh to {}: {e}", self.host);
+                }
+                bail!("cannot forward ports over ssh to {}: {err}", self.host);
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = stderr_drain.await;
+                let err = stderr_text(&stderr);
+                if err.is_empty() {
+                    bail!("timed out waiting for ssh port forwarding to {}", self.host);
+                }
+                bail!("timed out waiting for ssh port forwarding to {}: {err}", self.host);
+            }
+        }
+        Ok(PortForwarder::new(bound, child, Some(stdin), stderr, drain_pipe(stdout), stderr_drain))
     }
 
     pub async fn stop_confirmed(&self, name: &str) -> Result<()> {

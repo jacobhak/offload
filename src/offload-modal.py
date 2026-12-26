@@ -7,6 +7,7 @@
 
 import argparse
 import asyncio
+import ssl
 import sys
 
 import modal
@@ -24,11 +25,14 @@ async def create(a):
     app = await modal.App.lookup.aio(a.app, create_if_missing=True, environment_name=a.env)
 
     async def start(image):
-        sb = await modal.Sandbox.create.aio(
-            "sleep", "infinity", app=app, name=a.name, image=image, runtime="vm",
+        kwargs = dict(
+            app=app, name=a.name, image=image, runtime="vm",
             cpu=(a.cpu, max(a.cpu, float(a.cargo_jobs))), memory=(a.memory_mib, a.memory_mib), timeout=a.timeout,
             idle_timeout=600, env={"CARGO_BUILD_JOBS": str(a.cargo_jobs), "OFFLOAD_WORKDIR": a.workdir},
         )
+        if a.port:
+            kwargs["encrypted_ports"] = a.port
+        sb = await modal.Sandbox.create.aio("sleep", "infinity", **kwargs)
         try:
             p = await sb.exec.aio("true")
             await p.wait.aio()
@@ -92,6 +96,77 @@ async def terminate_id(a):
     return 0
 
 
+async def forward(a):
+    sb = await modal.Sandbox.from_id.aio(a.id)
+    tunnels = await sb.tunnels.aio(timeout=30)
+    ssl_ctx = ssl.create_default_context()
+    servers = []
+
+    async def pipe(src, dst):
+        try:
+            while chunk := await src.read(65536):
+                dst.write(chunk)
+                await dst.drain()
+        except (OSError, asyncio.CancelledError):
+            pass
+        finally:
+            try:
+                if dst.can_write_eof():
+                    dst.write_eof()
+            except OSError:
+                pass
+
+    def make_handler(host, port):
+        async def handle(reader, writer):
+            up_writer = None
+            tasks = []
+            try:
+                up_reader, up_writer = await asyncio.open_connection(host, port, ssl=ssl_ctx, server_hostname=host)
+                c2u = asyncio.create_task(pipe(reader, up_writer))
+                u2c = asyncio.create_task(pipe(up_reader, writer))
+                tasks = [c2u, u2c]
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                if c2u in done and u2c not in done:
+                    # TLS writers cannot signal half-close; give an in-flight response a brief window before closing.
+                    try:
+                        await asyncio.wait_for(asyncio.shield(u2c), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        pass
+            except OSError:
+                pass
+            finally:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                for w in (writer, up_writer):
+                    if w is not None:
+                        w.close()
+                        try:
+                            await w.wait_closed()
+                        except OSError:
+                            pass
+        return handle
+
+    try:
+        for spec in a.ports:
+            local_s, remote_s = spec.split(":", 1)
+            local_port, remote_port = int(local_s), int(remote_s)
+            if remote_port not in tunnels:
+                raise RuntimeError(f"sandbox has no tunnel for port {remote_port}")
+            host, port = tunnels[remote_port].tls_socket
+            server = await asyncio.start_server(make_handler(host, port), "127.0.0.1", local_port)
+            bound_port = server.sockets[0].getsockname()[1]
+            servers.append(server)
+            print(f"FORWARD {bound_port} {remote_port}", flush=True)
+        await asyncio.gather(*(s.serve_forever() for s in servers))
+    finally:
+        for s in servers:
+            s.close()
+    return 0
+
+
 async def snapshot(a):
     sb = await modal.Sandbox.from_id.aio(a.id)
     image = await sb.snapshot_filesystem.aio(timeout=600, ttl=30 * 86400)
@@ -133,10 +208,14 @@ def main():
     c.add_argument("--cargo-jobs", type=int, required=True)
     c.add_argument("--timeout", type=int, required=True)
     c.add_argument("--base")
+    c.add_argument("--port", action="append", type=int, default=[])
     e = sub.add_parser("exec")
     e.add_argument("-i", action="store_true")
     e.add_argument("id")
     e.add_argument("args", nargs=argparse.REMAINDER)
+    f = sub.add_parser("forward")
+    f.add_argument("id")
+    f.add_argument("ports", nargs="+")
     sub.add_parser("terminate").add_argument("name")
     sub.add_parser("terminate-id").add_argument("id")
     sub.add_parser("snapshot").add_argument("id")
@@ -150,8 +229,8 @@ def main():
     a = p.parse_args()
     if a.verb == "exec" and a.args[:1] == ["--"]:
         a.args = a.args[1:]
-    verbs = {"doctor": doctor, "create": create, "exec": exec_, "terminate": terminate, "terminate-id": terminate_id,
-             "snapshot": snapshot, "base-get": base_get, "base-put": base_put}
+    verbs = {"doctor": doctor, "create": create, "exec": exec_, "forward": forward, "terminate": terminate,
+             "terminate-id": terminate_id, "snapshot": snapshot, "base-get": base_get, "base-put": base_put}
     try:
         sys.exit(asyncio.run(verbs[a.verb](a)))
     except KeyboardInterrupt:

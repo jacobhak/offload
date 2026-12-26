@@ -82,6 +82,32 @@ case $verb in
         ;;
     esac
     ;;
+  port-forward)
+    echo "$*" >> "$d/port_forwards"
+    if [ -n "${FAKE_FORWARD_FAIL:-}" ]; then
+      echo 'error: unable to forward port: forbidden' >&2
+      exit 1
+    fi
+    [ "${1:-}" = --address ] && [ "${2:-}" = 127.0.0.1 ] || exit 2
+    shift 2
+    [[ "${1:-}" == pod/* ]] || exit 2
+    shift
+    i=0
+    for spec in "$@"; do
+      local_port=${spec%%:*}
+      remote_port=${spec#*:}
+      if [ "$local_port" = 0 ] || [ -z "$local_port" ]; then
+        local_port=$((41000 + i))
+      fi
+      printf 'Forwarding from 127.0.0.1:%s -> %s\n' "$local_port" "$remote_port"
+      i=$((i + 1))
+    done
+    if [ -n "${FAKE_FORWARD_EXIT_AFTER_READY:-}" ]; then
+      echo 'error: lost connection to pod' >&2
+      exit 1
+    fi
+    exec tail -f /dev/null
+    ;;
   exec)
     [ "${1:-}" != -i ] || shift
     shift # the pod

@@ -51,6 +51,7 @@ pub async fn warm(ctx: &Ctx, command: Vec<String>, track: &Tracker) -> Result<Co
             placement: &repo.placement,
             resources: &repo.resources,
             base: base.as_ref().map(|b| b.1.as_str()),
+            ports: &[],
         };
         track.phase(Phase::Start);
         let target = ctx.start(&job, &live, track).await?;

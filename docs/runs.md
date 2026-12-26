@@ -51,6 +51,7 @@ Stdout contains one JSON object per line, flushed as it happens. Every record ha
 | `phase` | `phase`: the phase entered, such as `prepare`, `queued`, `upload`, `checkout`, `toolchain`, `command`, `results`, or `cleanup`. Phases can repeat. |
 | `output` | `data`, `encoding` (`utf8` or `hex`), and `stream` when identifiable. |
 | `artifact` | `path` relative to the worktree and `status` (`copied`, `retained`, `fetch_failed`, `copy_failed`, or `retention_failed`). Failures also include `error`. A path can have more than one status; `retained` means it is available through `offload artifacts`. |
+| `port` | `local_host` (`"127.0.0.1"`), `local_port`, and `remote_port` for each forwarded port once bound. |
 | `finished` | `outcome`, `exit_code`, and `error` if the run returned an error message. The last record. |
 
 `output` contains chunks, not lines. Encode `utf8` data as UTF-8 bytes and decode `hex` data as hexadecimal bytes
@@ -63,6 +64,33 @@ The `finished` outcome is `succeeded`, `command_failed`, `connection_lost`, `out
 `timed_out`, or `error`. Setup failures after argument parsing also produce a `finished` record, even if no
 destination was selected. The CLI exit status is unchanged. Help and argument errors are not runs. If the process
 is killed before it can finish or stdout is closed, the stream may end without `finished`.
+
+## Forwarding ports
+
+Pass `--port [LOCAL:]REMOTE` before `--` (repeatable) to forward one or more TCP ports from the running job to
+`127.0.0.1` on the local machine while the command runs:
+
+```sh
+offload run --port 3000 -- npm run dev
+offload run --port 0:3000 --json -- npm run dev
+```
+
+Passing a single port (`--port 3000`) binds the same local port (`127.0.0.1:3000`). Use `LOCAL:REMOTE` to choose a
+different local port, or `0:REMOTE` (or `:REMOTE`) to ask for an ephemeral local port. Each remote port can be
+forwarded once per run. Offload prints each `127.0.0.1:<local> -> <remote>` binding to stderr and emits a `port`
+event in `--json` mode before starting the command, then closes the local listener when the command exits or is
+cancelled.
+
+Backend details:
+
+- **Kubernetes:** uses `kubectl port-forward` on `127.0.0.1`. The client Role needs `create` on `pods/portforward`
+  (included in [deploy/kubernetes.yml](../deploy/kubernetes.yml)).
+- **SSH:** opens a dedicated SSH `-L` tunnel with `ControlPath=none`, `ClearAllForwardings=no`, and
+  `ExitOnForwardFailure=yes`.
+- **Modal:** opens Modal `encrypted_ports` on the sandbox and proxies `127.0.0.1:<local>` over TLS to the tunnel
+  endpoint. Modal's `*.w.modal.host` endpoint is publicly reachable without additional authentication by offload and
+  stays active for the sandbox's lifetime (until sandbox termination, including result collection), even after the
+  local proxy closes.
 
 ## Fetching build output and choosing an architecture
 

@@ -1,9 +1,14 @@
 use crate::backend::{Job, check_platform};
 use crate::config::{Os, cache_dir};
 use crate::git;
+use crate::port::{
+    FORWARD_TIMEOUT, PortForwarder, PortSpec, capture_stderr, drain_pipe, parse_modal_line, stderr_text,
+    wait_for_bindings,
+};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::Stdio;
+use tokio::io::BufReader;
 use tokio::process::Command;
 
 const SCRIPT: &str = include_str!("offload-modal.py");
@@ -89,6 +94,9 @@ impl Modal {
         if let Some(base) = job.base {
             args.extend(["--base".into(), base.to_string()]);
         }
+        for &port in job.ports {
+            args.extend(["--port".into(), port.to_string()]);
+        }
         let out = self
             .command(&args)
             .stdin(Stdio::null())
@@ -122,6 +130,46 @@ impl Modal {
         }
         cmd.arg(id).arg("--").args(args);
         cmd
+    }
+
+    /// Bridges Modal sandbox `encrypted_ports` tunnels to `127.0.0.1` via the Python helper.
+    pub async fn forward(&self, id: &str, ports: &[PortSpec]) -> Result<PortForwarder> {
+        let mut args = vec!["forward".to_string(), id.to_string()];
+        args.extend(ports.iter().map(PortSpec::to_string));
+        let mut child = self
+            .command(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("cannot run {}", self.bin))?;
+        let mut stdout = BufReader::new(child.stdout.take().context("no stdout")?);
+        let (stderr, stderr_drain) = capture_stderr(child.stderr.take().context("no stderr")?);
+        let bound =
+            match tokio::time::timeout(FORWARD_TIMEOUT, wait_for_bindings(&mut stdout, ports.len(), parse_modal_line))
+                .await
+            {
+                Ok(Ok(bound)) => bound,
+                Ok(Err(e)) => {
+                    let _ = child.wait().await;
+                    let _ = stderr_drain.await;
+                    let err = stderr_text(&stderr);
+                    if err.is_empty() {
+                        bail!("cannot forward ports to sandbox {id}: {e}");
+                    }
+                    bail!("cannot forward ports to sandbox {id}: {err}");
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = stderr_drain.await;
+                    let err = stderr_text(&stderr);
+                    if err.is_empty() {
+                        bail!("timed out waiting for Modal port forwarding on sandbox {id}");
+                    }
+                    bail!("timed out waiting for Modal port forwarding on sandbox {id}: {err}");
+                }
+            };
+        Ok(PortForwarder::new(bound, child, None, stderr, drain_pipe(stdout), stderr_drain))
     }
 
     /// Best effort: a sandbox that is already gone is what the caller wants.
