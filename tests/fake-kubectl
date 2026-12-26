@@ -111,6 +111,8 @@ case $verb in
     ;;
   exec)
     [ "${1:-}" != -i ] || shift
+    [ "${1:-}" = -c ] && [ "${2:-}" = build ] || { echo "fake-kubectl: exec without -c build: $*" >&2; exit 2; }
+    shift 2
     shift # the pod
     [ "${1:-}" != -- ] || shift
     if [ "$1" = cat ]; then

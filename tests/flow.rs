@@ -154,7 +154,11 @@ impl Env {
             .env("XDG_CONFIG_HOME", self.dir.join("cfg"))
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
             .env("XDG_STATE_HOME", self.dir.join("xdg-state"))
-            .env("TMPDIR", self.dir.join("tmp"));
+            .env("TMPDIR", self.dir.join("tmp"))
+            // Set when these tests themselves run inside an offload job; the fakes' remotes must not inherit them.
+            .env_remove("OFFLOAD_CACHE_DIR")
+            .env_remove("OFFLOAD_INPLACE")
+            .env_remove("OFFLOAD_WORKDIR");
         cmd
     }
 
