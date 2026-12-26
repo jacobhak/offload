@@ -54,7 +54,7 @@ a confirmed switch without storing scheduler messages or policy program output.
 A warm base is a starting filesystem, not a running builder. On Kubernetes, CI can put build output in the image
 named by `offload.toml`. On Modal, `offload warm` keeps `target/` in the checkout, removes the other top-level
 entries there and snapshots the whole filesystem. Using that snapshot as the sandbox image avoids a separate
-mounted cache. See [Warm bases](README.md#warm-bases) for lookup and publication requirements.
+mounted cache. See [Warm bases](docs/backends.md#warm-bases) for lookup and publication requirements.
 
 For Rust builds, use the same toolchain, build settings and checkout path when producing and consuming a base.
 Linux jobs use `/home/runner/_work/<repo>/<repo>` so CI can build at a matching path. A fresh checkout gives
