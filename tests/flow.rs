@@ -576,7 +576,7 @@ fn json_run_streams_both_pipes_before_the_command_can_exit() {
     assert_eq!(events[2]["destination"], "kubernetes");
     assert_eq!(
         events.iter().filter_map(|e| e["phase"].as_str()).collect::<Vec<_>>(),
-        ["prepare", "snapshot", "base_lookup", "start", "upload", "command"]
+        ["prepare", "snapshot", "base_lookup", "start", "upload", "checkout", "command"]
     );
     gate.write_all(b"continue\n").unwrap();
     let out = child.finish();
@@ -666,7 +666,10 @@ fn the_ledger_keeps_only_private_metadata_and_timings() {
     assert_eq!(run["destination"], "kubernetes");
     assert_eq!(run["outcome"], "succeeded");
     assert_eq!(run["exit_code"], 0);
-    assert_eq!(phases(run), ["prepare", "snapshot", "base_lookup", "start", "upload", "command", "results", "cleanup"]);
+    assert_eq!(
+        phases(run),
+        ["prepare", "snapshot", "base_lookup", "start", "upload", "checkout", "command", "results", "cleanup"]
+    );
     assert!(run["finished_at_ms"].as_i64().unwrap() >= run["started_at_ms"].as_i64().unwrap());
     let phase_ms: i64 = run["phases"].as_array().unwrap().iter().map(|p| p["duration_ms"].as_i64().unwrap()).sum();
     assert!(phase_ms <= run["duration_ms"].as_i64().unwrap());
@@ -1297,6 +1300,76 @@ fn a_preempted_job_runs_again_once() {
     assert!(phases.contains(&"retry_cleanup"));
 }
 
+/// A repository that pins a toolchain, and a `PATH` on which `rustup` is `script`.
+fn pinned_toolchain(env: &Env, script: &str) -> String {
+    env.write("rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\n");
+    let bin = env.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("rustup"), format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(bin.join("rustup"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
+}
+
+#[test]
+fn toolchain_setup_is_timed_apart_from_the_upload() {
+    let env = Env::new();
+    let gate = env.fifo("rustup-gate");
+    let path = pinned_toolchain(&env, &format!("echo installing; read -r _ < '{}'", gate.display()));
+    // Read and write, so opening it never blocks the test.
+    let mut release = OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+    let child = PendingRun(Some(
+        env.command_with("run", &["--json"], &[("PATH", &path)], &["true"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let until = Instant::now() + Duration::from_secs(8);
+    while env.report("ps").get(0).is_none_or(|run| phases(run).last() != Some(&"toolchain")) {
+        assert!(Instant::now() < until, "the toolchain phase never showed: {}", env.report("ps"));
+        std::thread::yield_now();
+    }
+    release.write_all(b"continue\n").unwrap();
+    let out = child.finish();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let events = run_events(&out);
+    let expected = [
+        "prepare",
+        "snapshot",
+        "base_lookup",
+        "start",
+        "upload",
+        "checkout",
+        "toolchain",
+        "command",
+        "results",
+        "cleanup",
+    ];
+    assert_eq!(events.iter().filter_map(|e| e["phase"].as_str()).collect::<Vec<_>>(), expected);
+    assert!(!stdout(&out).contains("offload:phase:"), "{}", stdout(&out));
+    assert!(out.stderr.is_empty(), "{}", stderr(&out));
+    assert_eq!(phases(&env.report("history")[0]), expected);
+}
+
+#[test]
+fn a_failed_toolchain_setup_is_reported_before_the_command_runs() {
+    let env = Env::new();
+    let path = pinned_toolchain(&env, "echo 'no such channel' >&2; exit 1");
+    let out = env.run(&[("PATH", &path)], &["echo", "ran"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        stderr(&out).trim(),
+        "offload: cannot copy the worktree into the job: no such channel\ncommand terminated with exit code 1"
+    );
+    let history = env.report("history");
+    assert_eq!(history[0]["outcome"], "error");
+    assert_eq!(
+        phases(&history[0]),
+        ["prepare", "snapshot", "base_lookup", "start", "upload", "checkout", "toolchain", "cleanup"]
+    );
+}
+
 #[test]
 fn cancelling_deletes_the_job_and_the_snapshot() {
     let env = Env::new();
@@ -1389,7 +1462,7 @@ fn warm_publishes_a_base_that_later_runs_start_from() {
     assert_eq!(warm["outcome"], "succeeded");
     assert_eq!(
         phases(warm),
-        ["prepare", "snapshot", "base_lookup", "start", "upload", "command", "publish", "cleanup"]
+        ["prepare", "snapshot", "base_lookup", "start", "upload", "checkout", "command", "publish", "cleanup"]
     );
     let usage = env.report("usage");
     assert_eq!(usage[0]["kind"], "run");

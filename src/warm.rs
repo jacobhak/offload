@@ -54,8 +54,7 @@ pub async fn warm(ctx: &Ctx, command: Vec<String>, track: &Tracker) -> Result<Co
         };
         track.phase(Phase::Start);
         let target = ctx.start(&job, &live, track).await?;
-        track.phase(Phase::Upload);
-        receive(&ctx.backend, &target, &snap).await?;
+        receive(&ctx.backend, &target, &snap, track).await?;
 
         track.phase(Phase::Command);
         let (code, last) = stream(&ctx.backend, &target, &command, track).await?;

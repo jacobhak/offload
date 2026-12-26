@@ -419,7 +419,7 @@ Stdout contains one JSON object per line, flushed as it happens. Every record ha
 | --- | --- |
 | `started` | None. The first record for the run. |
 | `destination` | `destination`: the selected name. Emitted again if automatic routing switches destinations. |
-| `phase` | `phase`: the phase entered, such as `prepare`, `queued`, `command`, `results`, or `cleanup`. Phases can repeat. |
+| `phase` | `phase`: the phase entered, such as `prepare`, `queued`, `upload`, `checkout`, `toolchain`, `command`, `results`, or `cleanup`. Phases can repeat. |
 | `output` | `data`, `encoding` (`utf8` or `hex`), and `stream` when identifiable. |
 | `artifact` | `path` relative to the worktree and `status` (`copied`, `retained`, `fetch_failed`, `copy_failed`, or `retention_failed`). Failures also include `error`. A path can have more than one status; `retained` means it is available through `offload artifacts`. |
 | `finished` | `outcome`, `exit_code`, and `error` if the run returned an error message. The last record. |
@@ -526,6 +526,10 @@ including startup, transfers and cleanup, not remote compute time. A retry stays
 an assigned node until the next poll sees it assigned or running. Job creation and container startup (including
 image pulls) count as `start`, which can appear on both sides of a queue wait. Short waits between polls may not
 be observed.
+
+Copying the worktree into the job is three phases, for `run` and `warm`. `upload` covers starting the remote setup
+and transferring the Git bundle, `checkout` checks it out, and `toolchain` runs `rustup toolchain install`; it
+appears only when the checkout has a `rust-toolchain.toml`.
 
 If a client disappears without recording an outcome, the next offload command marks the run `interrupted`. Its finish
 timestamp is when offload detected the interruption; the total duration and exit code are unknown. This does not confirm
