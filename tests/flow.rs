@@ -2002,6 +2002,23 @@ fn a_pending_kubernetes_run_passes_the_ordered_wait_threshold_without_rerouting(
 }
 
 #[test]
+fn a_report_waits_out_a_slow_commit_by_another_client() {
+    let env = Env::new();
+    env.report("ps");
+    let mut db = rusqlite::Connection::open(env.database()).unwrap();
+    let commit = db.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive).unwrap();
+    let report = env.cli().arg("ps").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let (done, finished) = mpsc::channel();
+    let waiter = std::thread::spawn(move || done.send(report.wait_with_output().unwrap()).unwrap());
+    let early = finished.recv_timeout(Duration::from_secs(4));
+    assert!(early.is_err(), "gave up during the commit: {}", stderr(&early.unwrap()));
+    commit.commit().unwrap();
+    let out = finished.recv().unwrap();
+    waiter.join().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
 fn automatic_routing_waits_on_a_full_local_slot_before_falling_back() {
     let env = Env::modal();
     env.write_config(&env.automatic_order("modal", 1));

@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
-const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+// A writer can hold the database lock across a slow disk sync.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 const SCHEMA: &str = "
     CREATE TABLE runs (
         id TEXT PRIMARY KEY,
