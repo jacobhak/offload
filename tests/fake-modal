@@ -22,6 +22,11 @@ shift
 echo "$verb $*" >> "$d/calls"
 
 case $verb in
+  doctor)
+    [ "$#" -eq 0 ] || exit 2
+    printf '%s\n' "${FAKE_MODAL_PROBE_STDERR:-}" >&2
+    exit "${FAKE_MODAL_PROBE_RC:-0}"
+    ;;
   create)
     echo "$*" >> "$d/creates"
     echo "fake-modal: creating" >&2

@@ -58,6 +58,10 @@ impl Policy {
         };
         Self { automatic, rule }
     }
+
+    pub(crate) fn valid(&self) -> bool {
+        !matches!(self.rule, Rule::Invalid)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]

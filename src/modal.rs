@@ -22,7 +22,7 @@ pub struct Modal {
 
 impl Modal {
     pub fn new(app: &str, environment: Option<&str>, destination: Option<&str>) -> Result<Modal> {
-        let (bin, pre) = match std::env::var("OFFLOAD_MODAL").ok().filter(|b| !b.is_empty()) {
+        let (bin, pre) = match helper_override() {
             Some(bin) => (bin, Vec::new()),
             None => {
                 let path = write_script()?;
@@ -30,12 +30,23 @@ impl Modal {
                 ("uv".to_string(), pre.chain([path.to_string_lossy().into_owned()]).collect())
             }
         };
-        let mut base = vec!["--app".to_string(), app.to_string()];
-        if let Some(e) = environment {
-            base.extend(["--env".to_string(), e.to_string()]);
-        }
+        let base = helper_args(app, environment);
         let base_scope = destination.map(|name| format!("{app}:{name}"));
         Ok(Modal { bin, pre, base, base_scope })
+    }
+
+    pub(crate) fn doctor_commands(app: &str, environment: Option<&str>) -> (Command, Command) {
+        let (runner, mut probe) = match helper_override() {
+            Some(bin) => (Command::new(&bin), Command::new(bin)),
+            None => {
+                let mut probe = Command::new("python3");
+                // Do not install dependencies, write bytecode, or import from the worktree.
+                probe.args(["-B", "-P", "-c", SCRIPT]);
+                (Command::new("uv"), probe)
+            }
+        };
+        probe.args(helper_args(app, environment)).arg("doctor");
+        (runner, probe)
     }
 
     /// A helper command that dies with the future that waits for it.
@@ -174,6 +185,18 @@ impl Modal {
     fn base_key(&self, repo: &str) -> String {
         self.base_scope.as_ref().map_or_else(|| repo.into(), |scope| format!("{scope}:{repo}"))
     }
+}
+
+fn helper_override() -> Option<String> {
+    std::env::var("OFFLOAD_MODAL").ok().filter(|b| !b.is_empty())
+}
+
+fn helper_args(app: &str, environment: Option<&str>) -> Vec<String> {
+    let mut base = vec!["--app".to_string(), app.to_string()];
+    if let Some(e) = environment {
+        base.extend(["--env".to_string(), e.to_string()]);
+    }
+    base
 }
 
 /// The helper lives in the cache dir, named by version, and is rewritten when its content differs.

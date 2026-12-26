@@ -461,6 +461,10 @@ impl User {
         Self::from_raw(Self::read_raw()?.unwrap_or_default())
     }
 
+    pub(crate) fn load_if_present() -> Result<Option<Self>> {
+        Self::read_raw()?.map(Self::from_raw).transpose()
+    }
+
     fn from_raw(raw: RawUser) -> Result<User> {
         if let Some(destinations) = raw.destinations {
             if raw.backend.is_some()

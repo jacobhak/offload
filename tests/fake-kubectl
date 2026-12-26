@@ -23,6 +23,10 @@ shift
 echo "$verb $*" >> "$d/calls"
 
 case $verb in
+  config)
+    [[ "$*" == 'view --minify -o=jsonpath={.users[*].user.exec.command}{.users[*].user.auth-provider.name}' ]] || exit 2
+    printf '%s' "${FAKE_KUBE_AUTH_PLUGIN:-}"
+    ;;
   create)
     cat > "$d/job.json"
     jq -r .metadata.name "$d/job.json" > "$d/job"
@@ -34,6 +38,15 @@ case $verb in
     fi
     ;;
   get)
+    if [ "${1:-}" = --raw ]; then
+        [[ "$2" == '/api/v1/namespaces/'*'/pods?limit=1' ]] || exit 2
+        if [ -n "${FAKE_KUBE_PROBE_GATE:-}" ]; then
+            read -r _ < "$FAKE_KUBE_PROBE_GATE" || :
+        fi
+        printf '%s\n' "${FAKE_KUBE_PROBE_STDOUT:-}"
+        printf '%s\n' "${FAKE_KUBE_PROBE_STDERR:-}" >&2
+        exit "${FAKE_KUBE_PROBE_RC:-0}"
+    fi
     name=$(cat "$d/job")
     if [ -e "$d/preempted" ] || [ -e "$d/deleted_confirmed" ]; then
       echo '{"items":[]}'
