@@ -66,6 +66,10 @@ impl Fetched {
         Ok(Self { path: path.into(), source })
     }
 
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
     pub(crate) fn install(&self, root: &Path) -> Result<()> {
         let mut dir = open(root, DIRECTORY, Mode::empty())?;
         let path = Path::new(&self.path);

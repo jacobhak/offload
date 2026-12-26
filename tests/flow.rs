@@ -4,10 +4,11 @@
 use offload::git;
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 struct Env {
@@ -299,6 +300,138 @@ fn phases(run: &Value) -> Vec<&str> {
     run["phases"].as_array().unwrap().iter().map(|p| p["phase"].as_str().unwrap()).collect()
 }
 
+fn check_run_events(events: &[Value], code: i32) {
+    assert_eq!(events[0]["event"], "started");
+    let id = events[0]["run_id"].as_str().unwrap();
+    assert_eq!(id.len(), 32);
+    for event in events {
+        assert_eq!(event["version"], 1, "{event}");
+        assert_eq!(event["run_id"], id, "{event}");
+    }
+    let finished = events.last().unwrap();
+    assert_eq!(finished["event"], "finished");
+    assert_eq!(finished["exit_code"], code);
+    assert!(events[1..events.len() - 1].iter().all(|e| e["event"] != "started" && e["event"] != "finished"));
+}
+
+fn run_events(out: &Output) -> Vec<Value> {
+    assert!(out.stdout.ends_with(b"\n"), "{}", stdout(out));
+    let events: Vec<_> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+        .collect();
+    check_run_events(&events, out.status.code().unwrap());
+    events
+}
+
+fn event_bytes(event: &Value) -> Vec<u8> {
+    let data = event["data"].as_str().unwrap();
+    match event["encoding"].as_str().unwrap() {
+        "utf8" => data.as_bytes().to_vec(),
+        "hex" => {
+            assert_eq!(data.len() % 2, 0);
+            (0..data.len()).step_by(2).map(|i| u8::from_str_radix(&data[i..i + 2], 16).unwrap()).collect()
+        }
+        encoding => panic!("unknown output encoding {encoding}"),
+    }
+}
+
+#[test]
+fn json_run_streams_both_pipes_before_the_command_can_exit() {
+    let env = Env::new();
+    let path = env.fifo("json-gate");
+    let mut gate = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mut child = PendingRun(Some(
+        env.command_with(
+            "run",
+            &["--json"],
+            &[],
+            &[
+                "sh",
+                "-c",
+                r#"printf 'output-marker"\377'; printf 'mixed-marker\n' >&2; read -r line < "$1""#,
+                "sh",
+                path.to_str().unwrap(),
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    ));
+    let stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(serde_json::from_str::<Value>(&line.unwrap()).unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut events = Vec::new();
+    let (mut output, mut mixed) = (Vec::new(), Vec::new());
+    let until = Instant::now() + Duration::from_secs(8);
+    while output.len() < b"output-marker\"\xff".len() || mixed.len() < b"mixed-marker\n".len() {
+        let event = rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
+        assert_ne!(event["event"], "finished");
+        if event["event"] == "output" {
+            if event["stream"] == "stdout" {
+                output.extend(event_bytes(&event));
+            } else {
+                assert!(event.get("stream").is_none());
+                mixed.extend(event_bytes(&event));
+            }
+        }
+        events.push(event);
+    }
+    assert_eq!(output, b"output-marker\"\xff");
+    assert_eq!(mixed, b"mixed-marker\n");
+    assert!(child.0.as_mut().unwrap().try_wait().unwrap().is_none());
+    assert_eq!(events[2]["destination"], "kubernetes");
+    assert_eq!(
+        events.iter().filter_map(|e| e["phase"].as_str()).collect::<Vec<_>>(),
+        ["prepare", "snapshot", "base_lookup", "start", "upload", "command"]
+    );
+    gate.write_all(b"continue\n").unwrap();
+    let out = child.finish();
+    reader.join().unwrap();
+    events.extend(rx);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(out.stderr.is_empty(), "{}", stderr(&out));
+    check_run_events(&events, 0);
+    assert_eq!(events.last().unwrap()["outcome"], "succeeded");
+    assert_eq!(events[events.len() - 2]["phase"], "cleanup");
+    assert_eq!(events[0]["run_id"], env.report("history")[0]["id"]);
+    let ledger = std::fs::read(env.database()).unwrap();
+    for marker in [b"output-marker".as_slice(), b"mixed-marker"] {
+        assert!(!ledger.windows(marker.len()).any(|window| window == marker));
+    }
+}
+
+#[test]
+fn json_run_reports_validation_and_worker_setup_failures() {
+    let env = Env::new();
+    let out = env.run_with(&["--json", "--fetch", "../outside"], &["true"]);
+    let events = run_events(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[1]["phase"], "prepare");
+    assert_eq!(events[2]["outcome"], "error");
+    assert!(events[2]["error"].as_str().unwrap().contains("../outside"));
+    assert_eq!(env.calls("create"), 0);
+
+    let out = env.command_with("run", &["--json"], &[("FAKE_CREATE_LOST", "1")], &["true"]).output().unwrap();
+    let events = run_events(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(events[2]["destination"], "kubernetes");
+    assert_eq!(events[events.len() - 2]["phase"], "cleanup");
+    let finished = events.last().unwrap();
+    assert_eq!(finished["outcome"], "error");
+    assert!(finished["error"].as_str().unwrap().contains("lost create response"));
+    assert!(!events.iter().any(|e| e["phase"] == "command"));
+}
+
 #[test]
 fn reports_work_with_empty_state_outside_a_repository_and_without_configuration() {
     let env = Env::new();
@@ -386,8 +519,9 @@ fn an_insecure_state_directory_is_not_used_and_does_not_block_jobs() {
     let dir = db.parent().unwrap();
     std::fs::create_dir_all(dir).unwrap();
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let run = env.run(&[], &["true"]);
+    let run = env.run_with(&["--json"], &["true"]);
     assert!(run.status.success(), "{}", stderr(&run));
+    assert_eq!(run_events(&run).last().unwrap()["outcome"], "succeeded");
     assert!(stderr(&run).contains("cannot record run state"));
     let history = env.cli().current_dir(&env.dir).arg("history").output().unwrap();
     assert_eq!(history.status.code(), Some(1));
@@ -612,16 +746,28 @@ fn fetch_always_keeps_diagnostics_without_replacing_the_command_exit_code() {
     let env = Env::new();
     env.write(".gitignore", "ignored.txt\nlog/\n");
     let out = env.run_with(
-        &["--fetch", "ignored.txt", "--fetch-always", "missing", "--fetch-always", "log"],
+        &["--json", "--fetch", "ignored.txt", "--fetch-always", "missing", "--fetch-always", "log"],
         &["sh", "-c", "mkdir log; echo details > log/test.log; echo i > ignored.txt; exit 42"],
     );
     assert_eq!(out.status.code(), Some(42), "{}", stderr(&out));
+    let events = run_events(&out);
+    let artifacts: Vec<_> = events.iter().filter(|e| e["event"] == "artifact").collect();
+    assert_eq!(artifacts.len(), 3);
+    assert_eq!(artifacts[0]["path"], "log");
+    assert_eq!(artifacts[0]["status"], "copied");
+    assert_eq!(artifacts[1]["path"], "missing");
+    assert_eq!(artifacts[1]["status"], "fetch_failed");
+    assert!(artifacts[1]["error"].as_str().unwrap().contains("missing"));
+    assert_eq!(artifacts[2]["path"], "log");
+    assert_eq!(artifacts[2]["status"], "retained");
+    assert_eq!(events.last().unwrap()["outcome"], "command_failed");
     assert!(stderr(&out).contains("could not fetch missing:"));
     assert!(!env.repo().join("ignored.txt").exists());
     assert_eq!(env.read("log/test.log"), "details\n");
     let history = env.report("history");
     assert_eq!(history[0]["outcome"], "command_failed");
-    let id = history[0]["id"].as_str().unwrap();
+    let id = events[0]["run_id"].as_str().unwrap();
+    assert_eq!(history[0]["id"], id);
     assert_eq!(env.artifact_list(), json!([{ "run_id": id, "paths": ["log"] }]));
     let out = env.artifacts(&["get", id, "log/test.log", "--output", "failure.log"]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -1660,8 +1806,9 @@ fn automatic_routing_confirms_unlimited_kubernetes_withdrawal_before_using_modal
     let poll = env.fifo("first-poll");
     let delete = env.fifo("confirm-delete");
     let child = PendingRun(Some(
-        env.command(
+        env.command_with(
             "run",
+            &["--json"],
             &[
                 ("FAKE_PENDING_POLLS", "100"),
                 ("FAKE_FIRST_POLL_GATE", poll.to_str().unwrap()),
@@ -1687,7 +1834,10 @@ fn automatic_routing_confirms_unlimited_kubernetes_withdrawal_before_using_modal
     release_gate(&delete);
     let out = child.finish();
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stdout(&out), "one\n");
+    let events = run_events(&out);
+    assert_eq!(events[0]["run_id"], *id);
+    assert_eq!(events.iter().filter_map(|e| e["destination"].as_str()).collect::<Vec<_>>(), ["build", "cloud"]);
+    assert_eq!(events.iter().filter(|e| e["stream"] == "stdout").flat_map(event_bytes).collect::<Vec<_>>(), b"one\n");
     assert!(
         env.modal_log("calls")
             .lines()
@@ -1858,7 +2008,13 @@ fn startup_policy_can_wait_with_no_slots_without_reserving_and_can_be_cancelled(
             "#,
         );
         env.write_config(&format!("{fleet}[policy]\nautomatic = true\nprogram = {program:?}\n"));
-        let child = PendingRun(Some(env.command("run", &[], &["true"]).stderr(Stdio::piped()).spawn().unwrap()));
+        let child = PendingRun(Some(
+            env.command_with("run", &["--json"], &[], &["true"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
         let until = Instant::now() + Duration::from_secs(8);
         let waiting = loop {
             let ps = env.report("ps");
@@ -1878,7 +2034,12 @@ fn startup_policy_can_wait_with_no_slots_without_reserving_and_can_be_cancelled(
         if cancel {
             let pid = child.0.as_ref().unwrap().id().to_string();
             assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
-            assert_eq!(child.finish().status.code(), Some(130));
+            let out = child.finish();
+            assert_eq!(out.status.code(), Some(130));
+            let events = run_events(&out);
+            assert_eq!(events[0]["run_id"], *id);
+            assert!(events.iter().any(|e| e["phase"] == "policy_wait"));
+            assert_eq!(events.last().unwrap()["outcome"], "cancelled");
             assert_eq!(env.report("history")[0]["outcome"], "cancelled");
             assert!(env.explain(id)["destination"].is_null());
             assert_eq!(env.calls("create"), 1);

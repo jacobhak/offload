@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use offload::artifacts;
 use offload::config::Os;
 use offload::run::{self, Ctx, Fetch};
-use offload::state::{self, Completion, Kind, Outcome, Report, Tracker};
+use offload::state::{self, Kind, Report, Tracker};
 use offload::warm;
 use std::path::PathBuf;
 
@@ -17,6 +17,9 @@ struct Cli {
 enum Cmd {
     /// Run a command on a build node with the current worktree, then bring its file changes back
     Run {
+        /// Write live run events as JSON Lines to stdout
+        #[arg(long)]
+        json: bool,
         /// Only run on this architecture (amd64 or arm64), which offload.toml must list
         #[arg(long, value_name = "ARCH")]
         arch: Option<String>,
@@ -83,9 +86,9 @@ enum ArtifactCmd {
 }
 
 async fn execute(cmd: Cmd) -> anyhow::Result<i32> {
-    let (kind, command) = match &cmd {
-        Cmd::Run { command, .. } => (Kind::Run, command),
-        Cmd::Warm { command, .. } => (Kind::Warm, command),
+    let (kind, command, json) = match &cmd {
+        Cmd::Run { command, json, .. } => (Kind::Run, command, *json),
+        Cmd::Warm { command, .. } => (Kind::Warm, command, false),
         Cmd::Ps => return Report::Ps.print().map(|()| 0),
         Cmd::History => return Report::History.print().map(|()| 0),
         Cmd::Fleet => return Report::Fleet.print().map(|()| 0),
@@ -100,11 +103,11 @@ async fn execute(cmd: Cmd) -> anyhow::Result<i32> {
         Cmd::Explain { id } => return Report::Explain(id.clone()).print().map(|()| 0),
         Cmd::Recover { run_id, .. } => return state::recover_confirmed_stopped(run_id).map(|()| 0),
     };
-    let track = Tracker::start(kind, &command[0]);
+    let track = Tracker::start(kind, &command[0], json);
     let result = async {
         let cwd = std::env::current_dir()?;
         match cmd {
-            Cmd::Run { destination, os, arch, fetch, fetch_always, command } => {
+            Cmd::Run { destination, os, arch, fetch, fetch_always, command, .. } => {
                 let fetch = Fetch { on_success: fetch, always: fetch_always };
                 run::run(&cwd, destination.as_deref(), os, arch.as_deref(), command, fetch, &track).await
             }
@@ -116,7 +119,7 @@ async fn execute(cmd: Cmd) -> anyhow::Result<i32> {
         }
     }
     .await;
-    track.finish(result.as_ref().copied().unwrap_or(Completion { outcome: Outcome::Error, code: 1 }));
+    track.finish(&result);
     result.map(|completion| completion.code)
 }
 

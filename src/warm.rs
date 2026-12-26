@@ -58,7 +58,7 @@ pub async fn warm(ctx: &Ctx, command: Vec<String>, track: &Tracker) -> Result<Co
         receive(&ctx.backend, &target, &snap).await?;
 
         track.phase(Phase::Command);
-        let (code, last) = stream(&ctx.backend, &target, &command).await?;
+        let (code, last) = stream(&ctx.backend, &target, &command, track).await?;
         if code != 0 {
             let outcome = if ctx.backend.connection_lost(code, &last) {
                 eprintln!("offload: connection to the job lost; run the command again");
