@@ -106,7 +106,7 @@ fn copy_node(source: &Path, parent: &OwnedFd, name: &OsStr, replace: bool) -> Re
     let mut input = File::open(source)?;
     // Replace the directory entry, not the inode: local symlinks and hard links must not redirect writes.
     let temp = format!(".offload-{}", uuid::Uuid::new_v4().simple());
-    let mode = Mode::from_bits_truncate(meta.permissions().mode() & 0o700);
+    let mode = Mode::from_bits_truncate((meta.permissions().mode() & 0o700) as _);
     let mut output = File::from(openat(
         parent,
         temp.as_str(),
