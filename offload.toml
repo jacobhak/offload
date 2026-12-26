@@ -1,4 +1,4 @@
-image = "mcr.microsoft.com/devcontainers/rust:1-bookworm"
+image = "ghcr.io/jacobhak/offload-dev:master"
 arch = ["amd64", "arm64"]
 
 [resources]
