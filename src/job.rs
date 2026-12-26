@@ -96,6 +96,16 @@ pub fn spec(job: &Job, cache_host_path: Option<&Path>) -> Value {
     });
     if !volumes.is_empty() {
         pod["volumes"] = Value::Array(volumes);
+        // The kubelet creates a missing hostPath directory as root 0755; the build runs as the image's user.
+        pod["initContainers"] = json!([{
+            "name": "cache-perms",
+            "image": job.image,
+            "imagePullPolicy": "Always",
+            "command": ["chmod", "0777", CACHE_MOUNT_PATH],
+            "securityContext": {"runAsUser": 0},
+            "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"memory": "16Mi"}},
+            "volumeMounts": [{"name": "offload-cache", "mountPath": CACHE_MOUNT_PATH}],
+        }]);
     }
     if let Some(class) = &p.priority_class {
         pod["priorityClassName"] = json!(class);
@@ -265,6 +275,10 @@ mod tests {
         );
         let c = &pod["containers"][0];
         assert_eq!(c["volumeMounts"], json!([{"name": "offload-cache", "mountPath": "/var/cache/offload"}]));
+        let init = &pod["initContainers"][0];
+        assert_eq!(init["command"], json!(["chmod", "0777", "/var/cache/offload"]));
+        assert_eq!(init["securityContext"]["runAsUser"], 0);
+        assert_eq!(init["volumeMounts"], c["volumeMounts"]);
         assert!(
             c["env"].as_array().unwrap().contains(&json!({"name": "OFFLOAD_CACHE_DIR", "value": "/var/cache/offload"}))
         );

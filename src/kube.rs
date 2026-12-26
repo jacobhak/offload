@@ -129,12 +129,13 @@ impl Kube {
         Ok(())
     }
 
-    /// `kubectl exec POD -- ARGS`, with stdin on or off; the caller sets the other streams.
+    /// `kubectl exec -c build POD -- ARGS`, with stdin on or off; the caller sets the other streams.
     pub fn exec(&self, pod: &str, stdin: bool, args: &[String]) -> Command {
         let mut cmd = self.command(&["exec"]);
         if stdin {
             cmd.arg("-i");
         }
+        cmd.args(["-c", "build"]);
         cmd.arg(pod).arg("--").args(args);
         cmd
     }
