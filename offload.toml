@@ -1,5 +1,6 @@
 image = "ghcr.io/jacobhak/offload-dev:master"
 arch = ["amd64", "arm64"]
+cache_paths = ["target"]
 
 [resources]
 memory = "2Gi"
