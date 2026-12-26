@@ -1,6 +1,8 @@
 # The cluster side of offload: a namespace, a priority class, a quota, a service account that can only manage Jobs,
 # exec into their pods and read their logs and events in this namespace, and a network policy for build pods.
 # Build pods run as the image's user with no service account token, so the namespace can enforce `baseline`.
+# If you configure `cache_host_path` for node-local incremental caching, `hostPath` volumes require `privileged`
+# (or a namespace exemption) instead of `baseline`.
 #
 #   kubectl apply -f deploy/kubernetes.yml
 #   kubectl label node <node>... offload/build=true

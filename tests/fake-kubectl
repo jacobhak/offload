@@ -68,7 +68,8 @@ case $verb in
         {type: "PodScheduled", status: "False", reason: "Unschedulable",
          message: "0/3 nodes are available: insufficient memory."}]}}]}'
     else
-      jq -n --arg n "$name-pod" '{items: [{metadata: {name: $n}, status: {phase: "Running", conditions: []}}]}'
+      jq -n --arg n "$name-pod" --arg node "${FAKE_NODE_NAME:-worker}" \
+        '{items: [{metadata: {name: $n}, spec: {nodeName: $node}, status: {phase: "Running", conditions: []}}]}'
     fi
     ;;
   delete)
@@ -117,6 +118,15 @@ case $verb in
       exit 0
     fi
     export OFFLOAD_WORKDIR="$d/work" TMPDIR="$d/tmp"
+    unset OFFLOAD_CACHE_DIR
+    if [ -f "$d/job.json" ]; then
+      cache_env=$(jq -r '.spec.template.spec.containers[0].env[]? | select(.name=="OFFLOAD_CACHE_DIR") | .value' "$d/job.json")
+      cache_host=$(jq -r '.spec.template.spec.volumes[]? | select(.name=="offload-cache") | .hostPath.path' "$d/job.json")
+      if [ -n "$cache_env" ] && [ -n "$cache_host" ]; then
+        export OFFLOAD_CACHE_DIR="$cache_host"
+        mkdir -p "$OFFLOAD_CACHE_DIR"
+      fi
+    fi
     if [ -n "${FAKE_FETCH_ARCHIVE:-}" ] && [[ "${3:-}" == *'exec tar -cf - --'* ]]; then
       exec cat "$FAKE_FETCH_ARCHIVE"
     fi

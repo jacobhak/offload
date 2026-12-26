@@ -221,8 +221,8 @@ impl<'a> Probe<'a> {
     fn prepare(d: &'a Destination, report: &mut Report, connect: bool) -> Self {
         let available = |cmd: &Command, code| executable(cmd.as_std().get_program()).then_some(()).ok_or(code);
         match &d.backend {
-            BackendConfig::Kubernetes { kubeconfig, context, namespace, .. } => {
-                let kube = Kube::new(kubeconfig, context.as_deref(), namespace);
+            BackendConfig::Kubernetes { kubeconfig, context, namespace, cache_host_path, .. } => {
+                let kube = Kube::new(kubeconfig, context.as_deref(), namespace, cache_host_path.clone());
                 report.add("backend_tool", available(&kube.command(&["version"]), "missing_kubectl"));
                 report.add("kubeconfig", regular_file(kubeconfig).map_err(|_| "kubeconfig_unreadable"));
                 Self::Kubernetes(kube, namespace)

@@ -24,21 +24,31 @@ pub enum PodWait {
 pub struct Kube {
     bin: String,
     base: Vec<String>,
+    cache_host_path: Option<std::path::PathBuf>,
 }
 
 impl Kube {
-    pub fn new(kubeconfig: &Path, context: Option<&str>, namespace: &str) -> Kube {
+    pub fn new(
+        kubeconfig: &Path,
+        context: Option<&str>,
+        namespace: &str,
+        cache_host_path: Option<std::path::PathBuf>,
+    ) -> Kube {
         let bin = std::env::var("KUBECTL").ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "kubectl".into());
         let mut base = vec!["--kubeconfig".to_string(), kubeconfig.to_string_lossy().into_owned()];
         if let Some(context) = context {
             base.extend(["--context".to_string(), context.to_string()]);
         }
         base.extend(["-n".to_string(), namespace.to_string()]);
-        Kube { bin, base }
+        Kube { bin, base, cache_host_path }
     }
 
-    /// Waits for the Job's pod to run and returns its name.
-    pub async fn wait_running(&self, job: &str, on_pending: impl FnMut(PodWait)) -> Result<String> {
+    pub fn cache_host_path(&self) -> Option<&Path> {
+        self.cache_host_path.as_deref()
+    }
+
+    /// Waits for the Job's pod to run and returns its name and assigned node.
+    pub async fn wait_running(&self, job: &str, on_pending: impl FnMut(PodWait)) -> Result<(String, Option<String>)> {
         wait_running(self, job, on_pending).await
     }
 
@@ -184,7 +194,7 @@ fn preempted_by(pods: &Value) -> bool {
         .is_some_and(|cs| cs.iter().any(|c| c["type"] == "DisruptionTarget" && c["reason"] == "PreemptionByScheduler"))
 }
 
-async fn wait_running(kube: &Kube, job: &str, mut on_pending: impl FnMut(PodWait)) -> Result<String> {
+async fn wait_running(kube: &Kube, job: &str, mut on_pending: impl FnMut(PodWait)) -> Result<(String, Option<String>)> {
     let started = Instant::now();
     let mut said = false;
     loop {
@@ -193,7 +203,10 @@ async fn wait_running(kube: &Kube, job: &str, mut on_pending: impl FnMut(PodWait
             let name = pod["metadata"]["name"].as_str().unwrap_or_default().to_string();
             let phase = pod["status"]["phase"].as_str().unwrap_or_default();
             match phase {
-                "Running" => return Ok(name),
+                "Running" => {
+                    let node = pod["spec"]["nodeName"].as_str().filter(|s| !s.is_empty()).map(String::from);
+                    return Ok((name, node));
+                }
                 "Succeeded" | "Failed" => bail!("the job's pod ended before the command ran"),
                 _ => {}
             }

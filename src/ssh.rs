@@ -115,7 +115,43 @@ impl Ssh {
             env.push_str(&format!("export {k}={}\n", quote(v)));
         }
         let exclusive = if self.limited { "mkdir -p \"${J%/*}\" && mkdir \"$J\" && " } else { "" };
-        let remote = format!("J={j}; {exclusive}mkdir -p \"$J/pids\" \"$J/work\" && cat > \"$J/env\"");
+        let cache_setup = if let Some(cache) = &job.cache
+            && !cache.paths.is_empty()
+        {
+            let base_dir = format!("\"$HOME\"/{}", quote(&self.dir));
+            let w = format!("{base_dir}/worktrees/{}", quote(cache.key));
+            let inplace_env = format!("export OFFLOAD_WORKDIR={w}/work\nexport OFFLOAD_INPLACE=1");
+            let paths = cache.paths.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ");
+            let clone_cmd = if self.os == Os::Macos {
+                r#"cp -cR "$W/work/$p" "$J/work/$p" 2>/dev/null || cp -R "$W/work/$p" "$J/work/$p" 2>/dev/null || true"#
+            } else {
+                r#"cp --reflink=auto -a "$W/work/$p" "$J/work/$p" 2>/dev/null || cp -a "$W/work/$p" "$J/work/$p" 2>/dev/null || true"#
+            };
+            format!(
+                "; W={w}; mkdir -p \"$W\"; \
+                 if [ -d \"$W/lock\" ]; then \
+                   owner=$(cat \"$W/lock/owner\" 2>/dev/null || true); \
+                   if [ -n \"$owner\" ] && [ ! -d {base_dir}/\"$owner\" ]; then rm -rf \"$W/lock\"; fi; \
+                 fi; \
+                 if mkdir \"$W/lock\" 2>/dev/null; then \
+                   printf '%s\\n' {} > \"$W/lock/owner\" && \
+                   printf '%s\\n' \"$W\" > \"$J/worktree\" && \
+                   mkdir -p \"$W/work\" && \
+                   printf '%s\\n' {} >> \"$J/env\"; \
+                 else \
+                   for p in {paths}; do \
+                     if [ -e \"$W/work/$p\" ]; then \
+                       mkdir -p \"$J/work/$(dirname \"$p\")\" && {clone_cmd}; \
+                     fi; \
+                   done; \
+                 fi",
+                quote(job.name),
+                quote(&inplace_env),
+            )
+        } else {
+            String::new()
+        };
+        let remote = format!("J={j}; {exclusive}mkdir -p \"$J/pids\" \"$J/work\" && cat > \"$J/env\"{cache_setup}");
         let mut child = self
             .command(&remote)
             .stdin(Stdio::piped())
@@ -249,9 +285,13 @@ impl Ssh {
 
     pub async fn stop_confirmed(&self, name: &str) -> Result<()> {
         let j = self.job_dir(name);
-        // Rename with the gate still held so a delayed exec cannot enter during directory removal.
+        let owner = quote(name);
+        // Release the worktree lock only while we still own it and before renaming $J so another job
+        // cannot reclaim the lock as stale and have it deleted underneath them.
         let remote = format!(
             "J={j}; mkdir \"$J/gate\" || exit 1; [ ! -e \"$J.stopped\" ] && \
+             ( if [ -f \"$J/worktree\" ]; then W=$(cat \"$J/worktree\"); \
+               [ \"$(cat \"$W/lock/owner\" 2>/dev/null)\" = {owner} ] && rm -rf \"$W/lock\"; fi; true ) && \
              mv \"$J\" \"$J.stopped\" && rm -rf \"$J.stopped\""
         );
         let out = self.command(&remote).stdin(Stdio::null()).output().await?;
@@ -264,6 +304,7 @@ impl Ssh {
     /// Best effort: ends every command of the job, then removes its directory.
     pub async fn stop(&self, name: &str) {
         let j = self.job_dir(name);
+        let owner = quote(name);
         let remote = format!(
             "J={j}\n\
              for f in \"$J\"/pids/*; do [ -f \"$f\" ] && g=$(cat \"$f\") && [ -n \"$g\" ] && kill -TERM -- -\"$g\" 2>/dev/null; done\n\
@@ -274,6 +315,7 @@ impl Ssh {
                while [ \"$i\" -lt 25 ] && kill -0 -- -\"$g\" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done\n\
                kill -0 -- -\"$g\" 2>/dev/null && kill -KILL -- -\"$g\" 2>/dev/null\n\
              done\n\
+             if [ -f \"$J/worktree\" ]; then W=$(cat \"$J/worktree\"); [ \"$(cat \"$W/lock/owner\" 2>/dev/null)\" = {owner} ] && rm -rf \"$W/lock\"; fi\n\
              rm -rf \"$J\"; true"
         );
         let _ = self.command(&remote).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().await;

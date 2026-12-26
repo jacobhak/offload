@@ -1,5 +1,8 @@
 use crate::backend::Job;
 use serde_json::{Value, json};
+use std::path::Path;
+
+pub(crate) const CACHE_MOUNT_PATH: &str = "/var/cache/offload";
 
 /// A Job name that Kubernetes accepts: lower-case alphanumerics and dashes, at most 63 characters.
 pub fn job_name(repo: &str, id: &str) -> String {
@@ -14,7 +17,7 @@ pub fn job_name(repo: &str, id: &str) -> String {
 }
 
 /// The Job for one command: a pod that sleeps while offload copies the worktree in and runs commands in it.
-pub fn spec(job: &Job) -> Value {
+pub fn spec(job: &Job, cache_host_path: Option<&Path>) -> Value {
     let (p, r) = (job.placement, job.resources);
     let labels = json!({"app": "offload", "offload/run": job.run_id});
     let tolerations: Vec<Value> = p
@@ -38,33 +41,62 @@ pub fn spec(job: &Job) -> Value {
             ]}],
         },
     });
+    let mut preferred = Vec::new();
     if !p.avoid_node_labels.is_empty() {
         let avoid: Vec<Value> =
             p.avoid_node_labels.iter().map(|k| json!({"key": k, "operator": "DoesNotExist"})).collect();
-        node_affinity["preferredDuringSchedulingIgnoredDuringExecution"] =
-            json!([{"weight": 100, "preference": {"matchExpressions": avoid}}]);
+        preferred.push(json!({"weight": 100, "preference": {"matchExpressions": avoid}}));
     }
+    let cache = cache_host_path.zip(job.cache.as_ref());
+    if let Some((_, cache)) = cache
+        && let Some(node) = cache.preferred_node
+    {
+        preferred.push(json!({
+            "weight": 50,
+            "preference": {"matchFields": [
+                {"key": "metadata.name", "operator": "In", "values": [node]},
+            ]},
+        }));
+    }
+    if !preferred.is_empty() {
+        node_affinity["preferredDuringSchedulingIgnoredDuringExecution"] = Value::Array(preferred);
+    }
+    let mut env = vec![
+        json!({"name": "CARGO_BUILD_JOBS", "value": r.cargo_jobs.to_string()}),
+        json!({"name": "OFFLOAD_WORKDIR", "value": job.workdir}),
+    ];
+    let mut container = json!({
+        "name": "build",
+        "image": job.image,
+        "imagePullPolicy": "Always",
+        "command": ["sleep", r.timeout.to_string()],
+        "resources": {
+            "requests": {"cpu": r.cpu.to_string(), "memory": r.memory, "ephemeral-storage": r.ephemeral_storage},
+            "limits": {"memory": r.memory},
+        },
+    });
+    let mut volumes = Vec::new();
+    if let Some((host_path, cache)) = cache {
+        let worktree_host_path = host_path.join(cache.key);
+        env.push(json!({"name": "OFFLOAD_CACHE_DIR", "value": CACHE_MOUNT_PATH}));
+        container["volumeMounts"] = json!([{"name": "offload-cache", "mountPath": CACHE_MOUNT_PATH}]);
+        volumes.push(json!({
+            "name": "offload-cache",
+            "hostPath": {"path": worktree_host_path.to_string_lossy(), "type": "DirectoryOrCreate"},
+        }));
+    }
+    container["env"] = Value::Array(env);
     let mut pod = json!({
         "restartPolicy": "Never",
         "automountServiceAccountToken": false,
         "nodeSelector": p.node_selector,
         "affinity": {"nodeAffinity": node_affinity},
         "tolerations": tolerations,
-        "containers": [{
-            "name": "build",
-            "image": job.image,
-            "imagePullPolicy": "Always",
-            "command": ["sleep", r.timeout.to_string()],
-            "env": [
-                {"name": "CARGO_BUILD_JOBS", "value": r.cargo_jobs.to_string()},
-                {"name": "OFFLOAD_WORKDIR", "value": job.workdir},
-            ],
-            "resources": {
-                "requests": {"cpu": r.cpu.to_string(), "memory": r.memory, "ephemeral-storage": r.ephemeral_storage},
-                "limits": {"memory": r.memory},
-            },
-        }],
+        "containers": [container],
     });
+    if !volumes.is_empty() {
+        pod["volumes"] = Value::Array(volumes);
+    }
     if let Some(class) = &p.priority_class {
         pod["priorityClassName"] = json!(class);
     }
@@ -113,17 +145,21 @@ mod tests {
 
     fn make(p: &Placement, r: &Resources) -> Value {
         let arch = ["amd64".to_string(), "arm64".to_string()];
-        spec(&Job {
-            name: "offload-widget-1234abcd",
-            run_id: "1234abcd",
-            image: "reg/base:main",
-            workdir: "/home/runner/_work/widget/widget",
-            arch: &arch,
-            placement: p,
-            resources: r,
-            base: None,
-            ports: &[],
-        })
+        spec(
+            &Job {
+                name: "offload-widget-1234abcd",
+                run_id: "1234abcd",
+                image: "reg/base:main",
+                workdir: "/home/runner/_work/widget/widget",
+                arch: &arch,
+                placement: p,
+                resources: r,
+                base: None,
+                ports: &[],
+                cache: None,
+            },
+            None,
+        )
     }
 
     #[test]
@@ -195,6 +231,52 @@ mod tests {
         assert_eq!(c["resources"]["requests"], json!({"cpu": "0.5", "memory": "8192Mi", "ephemeral-storage": "20Gi"}));
         assert_eq!(c["resources"]["limits"], json!({"memory": "8192Mi"}));
         assert!(c["env"].as_array().unwrap().contains(&json!({"name": "CARGO_BUILD_JOBS", "value": "2"})));
+    }
+
+    #[test]
+    fn cache_host_path_mounts_volume_and_sets_soft_node_affinity() {
+        let arch = ["amd64".to_string()];
+        let paths = vec!["target".to_string()];
+        let mut p = placement();
+        p.avoid_node_labels = vec!["example.com/slow-disk".into()];
+        let s = spec(
+            &Job {
+                name: "offload-widget-1234abcd",
+                run_id: "1234abcd",
+                image: "reg/base:main",
+                workdir: "/home/runner/_work/widget/widget",
+                arch: &arch,
+                placement: &p,
+                resources: &resources(),
+                base: None,
+                ports: &[],
+                cache: Some(crate::backend::JobCache {
+                    key: "widget-0123456789abcdef",
+                    paths: &paths,
+                    preferred_node: Some("build-node-1"),
+                }),
+            },
+            Some(Path::new("/var/cache/offload")),
+        );
+        let pod = &s["spec"]["template"]["spec"];
+        assert_eq!(
+            pod["volumes"],
+            json!([{"name": "offload-cache", "hostPath": {"path": "/var/cache/offload/widget-0123456789abcdef", "type": "DirectoryOrCreate"}}])
+        );
+        let c = &pod["containers"][0];
+        assert_eq!(c["volumeMounts"], json!([{"name": "offload-cache", "mountPath": "/var/cache/offload"}]));
+        assert!(
+            c["env"].as_array().unwrap().contains(&json!({"name": "OFFLOAD_CACHE_DIR", "value": "/var/cache/offload"}))
+        );
+        let prefs =
+            pod["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"].as_array().unwrap();
+        assert_eq!(prefs.len(), 2);
+        assert_eq!(prefs[0]["weight"], 100);
+        assert_eq!(prefs[1]["weight"], 50);
+        assert_eq!(
+            prefs[1]["preference"]["matchFields"][0],
+            json!({"key": "metadata.name", "operator": "In", "values": ["build-node-1"]})
+        );
     }
 
     #[test]

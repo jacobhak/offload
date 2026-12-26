@@ -83,9 +83,22 @@ fn is_env_name(k: &str) -> bool {
 
 #[derive(Debug, Clone)]
 pub enum BackendConfig {
-    Kubernetes { registry: String, kubeconfig: PathBuf, context: Option<String>, namespace: String },
-    Modal { app: String, environment: Option<String> },
-    Ssh { config: SshConfig, os: Os, arch: Option<&'static str> },
+    Kubernetes {
+        registry: String,
+        kubeconfig: PathBuf,
+        context: Option<String>,
+        namespace: String,
+        cache_host_path: Option<PathBuf>,
+    },
+    Modal {
+        app: String,
+        environment: Option<String>,
+    },
+    Ssh {
+        config: SshConfig,
+        os: Os,
+        arch: Option<&'static str>,
+    },
 }
 
 #[derive(Deserialize, Default)]
@@ -100,6 +113,7 @@ struct RawUser {
     kubeconfig: Option<String>,
     context: Option<String>,
     namespace: Option<String>,
+    cache_host_path: Option<String>,
     modal: Option<RawUserModal>,
     ssh: Option<RawSsh>,
     placement: Option<PlacementSettings>,
@@ -149,6 +163,7 @@ struct RawKubernetes {
     kubeconfig: Option<String>,
     context: Option<String>,
     namespace: Option<String>,
+    cache_host_path: Option<String>,
     #[serde(default)]
     placement: PlacementSettings,
 }
@@ -179,6 +194,8 @@ struct RawRepo {
     image: Option<String>,
     #[serde(default)]
     arch: Vec<String>,
+    #[serde(default)]
+    cache_paths: Vec<String>,
     modal: Option<RawRepoModal>,
     placement: Option<PlacementSettings>,
     resources: Option<RawResources>,
@@ -377,18 +394,29 @@ fn expand(path: &str) -> PathBuf {
     }
 }
 
+fn parse_host_path(path: Option<String>, field: &str) -> Result<Option<PathBuf>> {
+    let Some(path) = path.filter(|p| !p.is_empty()) else { return Ok(None) };
+    let p = PathBuf::from(&path);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        bail!("{field} {path:?} must be an absolute path without ..");
+    }
+    Ok(Some(p))
+}
+
 impl BackendConfig {
     fn kubernetes(
         registry: String,
         kubeconfig: Option<String>,
         context: Option<String>,
         namespace: Option<String>,
+        cache_host_path: Option<PathBuf>,
     ) -> Self {
         Self::Kubernetes {
             registry,
             kubeconfig: kubeconfig.map(|k| expand(&k)).unwrap_or_else(|| config_dir().join("kubeconfig")),
             context: context.filter(|c| !c.is_empty()),
             namespace: namespace.filter(|n| !n.is_empty()).unwrap_or_else(|| "offload".into()),
+            cache_host_path,
         }
     }
 
@@ -472,6 +500,7 @@ impl User {
                 || raw.kubeconfig.is_some()
                 || raw.context.is_some()
                 || raw.namespace.is_some()
+                || raw.cache_host_path.is_some()
                 || raw.modal.is_some()
                 || raw.ssh.is_some()
                 || raw.placement.is_some()
@@ -494,7 +523,11 @@ impl User {
                 let Some(registry) = raw.registry.filter(|r| !r.is_empty()) else {
                     bail!("~/.config/offload/config.toml has no registry");
                 };
-                ("kubernetes", BackendConfig::kubernetes(registry, raw.kubeconfig, raw.context, raw.namespace))
+                let cache_host_path = parse_host_path(raw.cache_host_path, "cache_host_path")?;
+                (
+                    "kubernetes",
+                    BackendConfig::kubernetes(registry, raw.kubeconfig, raw.context, raw.namespace, cache_host_path),
+                )
             }
             Some("modal") => ("modal", BackendConfig::modal(raw.modal.unwrap_or_default())),
             Some(other) => bail!("~/.config/offload/config.toml: unknown backend {other} (kubernetes or modal)"),
@@ -534,7 +567,9 @@ impl Destination {
                 if k.registry.is_empty() {
                     bail!("kubernetes.registry is required");
                 }
-                let backend = BackendConfig::kubernetes(k.registry, k.kubeconfig, k.context, k.namespace);
+                let cache_host_path = parse_host_path(k.cache_host_path, "kubernetes.cache_host_path")?;
+                let backend =
+                    BackendConfig::kubernetes(k.registry, k.kubeconfig, k.context, k.namespace, cache_host_path);
                 if matches!(&backend, BackendConfig::Kubernetes { kubeconfig, .. } if !kubeconfig.is_absolute()) {
                     bail!("kubernetes.kubeconfig must be an absolute path");
                 }
@@ -632,8 +667,40 @@ pub struct Repo {
     pub workdir: String,
     /// Architectures the image is built for; a job only lands on nodes of these.
     pub arch: Vec<String>,
+    /// Relative paths preserved across runs in the same worktree when the backend supports incremental caching.
+    pub cache_paths: Vec<String>,
     pub placement: Placement,
     pub resources: Resources,
+}
+
+/// Deterministic, filesystem-safe key isolating incremental caches per `(repo, worktree)`.
+pub fn worktree_cache_key(repo: &str, root: &Path) -> String {
+    let prefix: String =
+        repo.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(32).collect();
+    let prefix = prefix.trim_matches('-');
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in canonical.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if prefix.is_empty() { format!("{hash:016x}") } else { format!("{prefix}-{hash:016x}") }
+}
+
+fn parse_cache_paths(raw: Vec<String>) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for path in raw {
+        let clean = crate::artifacts::relative(Path::new(&path))
+            .with_context(|| format!("offload.toml: cache_paths {path:?}"))?;
+        let s = clean.into_os_string().into_string().expect("normalized UTF-8 path");
+        if s.starts_with(':') || s.chars().any(|c| matches!(c, '*' | '?' | '[' | ']' | '\\' | '!')) {
+            bail!("offload.toml: cache_paths {path:?} must be a literal path without pattern characters");
+        }
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    Ok(out)
 }
 
 /// The architectures an image supports: `amd64` when `offload.toml` names none.
@@ -690,6 +757,7 @@ pub(crate) struct RepoRequest {
     name: String,
     raw: RawRepo,
     arch: Vec<String>,
+    cache_paths: Vec<String>,
     resources: Resources,
 }
 
@@ -705,8 +773,9 @@ impl RepoRequest {
             bail!("the repository has no origin remote, which names the checkout path");
         };
         let arch = parse_arch(std::mem::take(&mut raw.arch))?;
+        let cache_paths = parse_cache_paths(std::mem::take(&mut raw.cache_paths))?;
         let resources = Resources::resolve(raw.resources.take().unwrap_or_default())?;
-        Ok(Self { root: root.to_path_buf(), name, raw, arch, resources })
+        Ok(Self { root: root.to_path_buf(), name, raw, arch, cache_paths, resources })
     }
 
     fn resolve(&self, destination: &Destination) -> Result<Repo> {
@@ -734,6 +803,7 @@ impl RepoRequest {
             workdir,
             image,
             arch: self.arch.clone(),
+            cache_paths: self.cache_paths.clone(),
             placement,
             resources: self.resources.clone(),
             name: name.clone(),

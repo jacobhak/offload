@@ -1,6 +1,6 @@
 use crate::artifacts::{self, Fetched};
-use crate::backend::{Backend, Job};
-use crate::config::{Destination, Limits, Os, Repo, RepoRequest, User};
+use crate::backend::{Backend, Job, JobCache};
+use crate::config::{Destination, Limits, Os, Repo, RepoRequest, User, worktree_cache_key};
 use crate::events::ArtifactStatus;
 use crate::git::{self, Applied, Snapshot};
 use crate::job;
@@ -114,7 +114,14 @@ impl Ctx {
             })
             .await;
         self.waits.set_wait(None);
-        ready
+        let (target, node) = ready?;
+        if let Some(node) = node
+            && job.cache.is_some()
+            && self.backend.kube_cache_enabled()
+        {
+            track.record_node(&self.destination, &self.repo.root, &node);
+        }
+        Ok(target)
     }
 
     async fn admit(&self, track: &Tracker) -> Result<()> {
@@ -166,8 +173,47 @@ enum Attempt {
 const CHECKOUT_MARKER: &str = "offload:phase:checkout";
 const TOOLCHAIN_MARKER: &str = "offload:phase:toolchain";
 
-/// Writes the bundle from stdin, checks it out at the checkout path and installs the pinned toolchain.
-fn receive_script(id: &str) -> String {
+/// Writes the bundle from stdin, checks it out at the checkout path, restores any cached build paths,
+/// and installs the pinned toolchain.
+fn receive_script(id: &str, cache_paths: &[String]) -> String {
+    let mut cache_section = String::new();
+    if !cache_paths.is_empty() {
+        let excludes = cache_paths
+            .iter()
+            .map(|p| format!("-e {} -e {}", quote(&format!("/{p}")), quote(&format!("/{p}/**"))))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let paths = cache_paths.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ");
+        cache_section = format!(
+            r#"if [ -n "${{OFFLOAD_INPLACE:-}}" ]; then
+  git clean -q -fdx {excludes}
+elif [ -n "${{OFFLOAD_CACHE_DIR:-}}" ]; then
+  src=$(readlink -f "$OFFLOAD_CACHE_DIR/current" 2>/dev/null || true)
+  if [ -n "$src" ] && [ -d "$src" ]; then
+    for p in {paths}; do
+      if [ -e "$src/$p" ]; then
+        if git ls-files --error-unmatch -- ":(literal)$p" >/dev/null 2>&1; then
+          continue
+        fi
+        unsafe=0
+        q=$p
+        while [ "${{q%/*}}" != "$q" ]; do
+          q=${{q%/*}}
+          if [ -L "$OFFLOAD_WORKDIR/$q" ]; then unsafe=1; break; fi
+        done
+        if [ "$unsafe" -eq 1 ] || [ -L "$OFFLOAD_WORKDIR/$p" ]; then
+          continue
+        fi
+        rm -rf "$OFFLOAD_WORKDIR/$p"
+        mkdir -p "$(dirname "$OFFLOAD_WORKDIR/$p")"
+        cp --reflink=auto -a "$src/$p" "$OFFLOAD_WORKDIR/$p" 2>/dev/null || cp -a "$src/$p" "$OFFLOAD_WORKDIR/$p" 2>/dev/null || true
+      fi
+    done
+  fi
+fi
+"#
+        );
+    }
     format!(
         r#"set -e
 b=$(mktemp)
@@ -176,10 +222,12 @@ cat > "$b"
 echo {CHECKOUT_MARKER}
 mkdir -p "$OFFLOAD_WORKDIR"
 cd "$OFFLOAD_WORKDIR"
-git init -q
-git fetch -q "$b" refs/offload/snapshot/{id}:refs/offload/snapshot
+if [ ! -d .git ]; then
+  git init -q
+fi
+git fetch -q "$b" +refs/offload/snapshot/{id}:refs/offload/snapshot
 git checkout -q -f --detach refs/offload/snapshot
-if [ -f rust-toolchain.toml ]; then
+{cache_section}if [ -f rust-toolchain.toml ]; then
   echo {TOOLCHAIN_MARKER}
   log=$(mktemp)
   rustup toolchain install > "$log" 2>&1 || {{ cat "$log" >&2; exit 1; }}
@@ -189,14 +237,61 @@ fi
 }
 
 /// Bundles what the command changed since the snapshot to stdout; nothing at all when it changed nothing.
-const RESULT_SCRIPT: &str = r#"set -e
+fn result_script(cache_paths: &[String]) -> String {
+    let unstage = if cache_paths.is_empty() {
+        String::new()
+    } else {
+        let paths = cache_paths.iter().map(|p| quote(&format!(":(literal){p}"))).collect::<Vec<_>>().join(" ");
+        format!("git reset -q -- {paths} 2>/dev/null || true\n")
+    };
+    format!(
+        r#"set -e
 cd "$OFFLOAD_WORKDIR"
 git add -A
-if git diff --cached --quiet; then exit 0; fi
+{unstage}if git diff --cached --quiet; then exit 0; fi
 git -c user.name=offload -c user.email=offload@localhost -c commit.gpgsign=false commit -q -m "offload result"
 git update-ref refs/offload/result HEAD
 git bundle create -q - refs/offload/result ^refs/offload/snapshot
-"#;
+"#
+    )
+}
+
+fn save_cache_script(id: &str, cache_paths: &[String]) -> String {
+    let paths = cache_paths.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ");
+    format!(
+        r#"set -e
+[ -n "${{OFFLOAD_CACHE_DIR:-}}" ] || exit 0
+cd "$OFFLOAD_WORKDIR"
+gen="gen.{id}"
+tmp="$OFFLOAD_CACHE_DIR/$gen"
+link="$OFFLOAD_CACHE_DIR/.link.{id}"
+prev=$(readlink "$OFFLOAD_CACHE_DIR/current" 2>/dev/null || true)
+rm -rf "$tmp" "$link"
+mkdir -p "$tmp"
+copied=0
+for p in {paths}; do
+  if [ -e "$p" ] && [ ! -L "$p" ]; then
+    mkdir -p "$tmp/$(dirname "$p")"
+    cp --reflink=auto -a "$p" "$tmp/$p" 2>/dev/null || cp -a "$p" "$tmp/$p"
+    copied=1
+  fi
+done
+if [ "$copied" -eq 1 ]; then
+  ln -s "$gen" "$link"
+  mv -fT "$link" "$OFFLOAD_CACHE_DIR/current"
+else
+  rm -rf "$tmp" "$OFFLOAD_CACHE_DIR/current"
+fi
+for d in "$OFFLOAD_CACHE_DIR"/gen.*; do
+  [ -d "$d" ] || continue
+  base=$(basename "$d")
+  if [ "$base" != "$gen" ] && [ "$base" != "$prev" ]; then
+    rm -rf "$d"
+  fi
+done
+"#
+    )
+}
 
 const RUN_SCRIPT: &str = r#"cd "$OFFLOAD_WORKDIR" && exec "$@""#;
 
@@ -254,13 +349,14 @@ pub async fn run(
     command: Vec<String>,
     fetch: Fetch,
     ports: Vec<PortSpec>,
+    no_cache: bool,
     track: &Tracker,
 ) -> Result<Completion> {
     validate_ports(&ports)?;
     let user = User::load()?;
     let live = Mutex::new(Live::default());
     let fetch = fetch.validate()?;
-    let work = RunWork { command: &command, fetch: &fetch, ports: &ports, live: &live, track };
+    let work = RunWork { command: &command, fetch: &fetch, ports: &ports, no_cache, live: &live, track };
     match user {
         User::Fleet { destinations, policy: Some(policy) } if destination.is_none() && policy.automatic => {
             let root = git::toplevel(cwd).await?;
@@ -486,6 +582,7 @@ struct RunWork<'a> {
     command: &'a [String],
     fetch: &'a Fetch,
     ports: &'a [PortSpec],
+    no_cache: bool,
     live: &'a Mutex<Live>,
     track: &'a Tracker,
 }
@@ -516,6 +613,18 @@ impl RunWork<'_> {
             None => None,
         };
         let remote_ports: Vec<u16> = self.ports.iter().map(|p| p.remote).collect();
+        let cache_key = (!self.no_cache && !repo.cache_paths.is_empty() && ctx.backend.cache_enabled())
+            .then(|| worktree_cache_key(&repo.name, &repo.root));
+        let preferred_node = if cache_key.is_some() && ctx.backend.kube_cache_enabled() {
+            self.track.last_node(&ctx.destination, &repo.root)
+        } else {
+            None
+        };
+        let cache = cache_key.as_deref().map(|key| JobCache {
+            key,
+            paths: &repo.cache_paths,
+            preferred_node: preferred_node.as_deref(),
+        });
         let job = Job {
             name: &name,
             run_id: &snap.id,
@@ -526,6 +635,7 @@ impl RunWork<'_> {
             resources: &repo.resources,
             base: base.as_ref().map(|b| b.1.as_str()),
             ports: &remote_ports,
+            cache,
         };
         self.track.phase(Phase::Start);
         let target = ctx.start(&job, self.live, self.track).await?;
@@ -550,10 +660,11 @@ impl RunWork<'_> {
 }
 
 async fn attempt(work: &RunWork<'_>, ctx: &Ctx, snap: &Snapshot, started: Started, may_retry: bool) -> Result<Attempt> {
-    let RunWork { command, fetch, ports, live, track } = work;
+    let RunWork { command, fetch, ports, no_cache, live, track } = work;
     let Started { name, target: pod } = started;
     let repo = &ctx.repo;
-    receive(&ctx.backend, &pod, snap, track).await?;
+    let cache_paths: &[String] = if *no_cache || !ctx.backend.cache_enabled() { &[] } else { &repo.cache_paths };
+    receive(&ctx.backend, &pod, snap, cache_paths, track).await?;
 
     let mut forwarder = if ports.is_empty() {
         None
@@ -607,8 +718,15 @@ async fn attempt(work: &RunWork<'_>, ctx: &Ctx, snap: &Snapshot, started: Starte
     let mut completion = Completion { outcome, code };
 
     track.phase(Phase::Results);
+    if !cache_paths.is_empty()
+        && ctx.backend.kube_cache_enabled()
+        && matches!(outcome, Outcome::Succeeded | Outcome::CommandFailed)
+        && let Err(e) = save_cache(&ctx.backend, &pod, &snap.id, cache_paths).await
+    {
+        eprintln!("offload: could not save cache: {e:#}");
+    }
     let result = snap.dir().join("result.bundle");
-    match fetch_result(&ctx.backend, &pod, &result).await {
+    match fetch_result(&ctx.backend, &pod, cache_paths, &result).await {
         Ok(()) => {
             if std::fs::metadata(&result).map(|m| m.len() > 0).unwrap_or(false) {
                 match git::apply_result(&repo.root, snap, &result).await {
@@ -699,9 +817,15 @@ async fn fetch_path(backend: &Backend, pod: &str, scratch: &Path, index: usize, 
     Fetched::unpack(std::fs::File::open(archive)?, path, &scratch.join(format!("artifact-{index}")))
 }
 
-pub(crate) async fn receive(backend: &Backend, pod: &str, snap: &git::Snapshot, track: &Tracker) -> Result<()> {
+pub(crate) async fn receive(
+    backend: &Backend,
+    pod: &str,
+    snap: &git::Snapshot,
+    cache_paths: &[String],
+    track: &Tracker,
+) -> Result<()> {
     track.phase(Phase::Upload);
-    let args = ["sh".to_string(), "-c".to_string(), receive_script(&snap.id)];
+    let args = ["sh".to_string(), "-c".to_string(), receive_script(&snap.id, cache_paths)];
     let bundle = std::fs::File::open(&snap.bundle).context("cannot open the snapshot bundle")?;
     let mut child = backend
         .exec(pod, true, &args)
@@ -800,9 +924,26 @@ async fn oom_killed(backend: &Backend, pod: &str) -> bool {
         .any(|n| n.trim().parse::<u64>().is_ok_and(|n| n > 0))
 }
 
+/// Persists cached build paths back to the Kubernetes node-local cache directory.
+async fn save_cache(backend: &Backend, pod: &str, id: &str, cache_paths: &[String]) -> Result<()> {
+    let args = ["sh".to_string(), "-c".to_string(), save_cache_script(id, cache_paths)];
+    let out = backend
+        .exec(pod, false, &args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?
+        .wait_with_output()
+        .await?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
 /// Saves the result bundle to `path`; an empty file means the command changed nothing.
-async fn fetch_result(backend: &Backend, pod: &str, path: &Path) -> Result<()> {
-    let args = ["sh".to_string(), "-c".to_string(), RESULT_SCRIPT.to_string()];
+async fn fetch_result(backend: &Backend, pod: &str, cache_paths: &[String], path: &Path) -> Result<()> {
+    let args = ["sh".to_string(), "-c".to_string(), result_script(cache_paths)];
     let file = std::fs::File::create(path)?;
     let out = backend
         .exec(pod, false, &args)

@@ -8,6 +8,13 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::process::Command;
 
+/// Worktree-scoped incremental build cache settings for a job.
+pub struct JobCache<'a> {
+    pub key: &'a str,
+    pub paths: &'a [String],
+    pub preferred_node: Option<&'a str>,
+}
+
 /// What a backend needs to start a job.
 pub struct Job<'a> {
     pub name: &'a str,
@@ -21,6 +28,8 @@ pub struct Job<'a> {
     pub base: Option<&'a str>,
     /// Remote ports to expose at job creation (used by Modal's encrypted_ports).
     pub ports: &'a [u16],
+    /// Incremental worktree cache settings, when enabled for this run.
+    pub cache: Option<JobCache<'a>>,
 }
 
 /// Where jobs run. Methods dispatch on the variant; the futures are not boxed.
@@ -59,8 +68,8 @@ pub(crate) async fn check_platform(mut cmd: Command, os: Os, arch: &str) -> Resu
 impl Backend {
     pub fn new(destination: &Destination) -> Result<Backend> {
         Ok(match &destination.backend {
-            BackendConfig::Kubernetes { kubeconfig, context, namespace, .. } => {
-                Backend::Kube(Kube::new(kubeconfig, context.as_deref(), namespace))
+            BackendConfig::Kubernetes { kubeconfig, context, namespace, cache_host_path, .. } => {
+                Backend::Kube(Kube::new(kubeconfig, context.as_deref(), namespace, cache_host_path.clone()))
             }
             BackendConfig::Modal { app, environment } => Backend::Modal(Modal::new(
                 app,
@@ -80,11 +89,19 @@ impl Backend {
         }
     }
 
+    pub fn kube_cache_enabled(&self) -> bool {
+        matches!(self, Backend::Kube(k) if k.cache_host_path().is_some())
+    }
+
+    pub fn cache_enabled(&self) -> bool {
+        matches!(self, Backend::Ssh(_)) || self.kube_cache_enabled()
+    }
+
     /// Starts creation and returns the acknowledged resource's identity, before checking readiness.
     pub async fn create(&self, job: &Job<'_>) -> Result<String> {
         match self {
             Backend::Kube(k) => {
-                k.create(&crate::job::spec(job)).await?;
+                k.create(&crate::job::spec(job, k.cache_host_path())).await?;
                 Ok(job.name.into())
             }
             Backend::Modal(m) => m.create(job).await,
@@ -92,15 +109,15 @@ impl Backend {
         }
     }
 
-    /// Returns what `exec` addresses (pod name, sandbox id, or SSH directory).
-    pub async fn ready(&self, created: String, on_pending: impl FnMut(PodWait)) -> Result<String> {
+    /// Returns what `exec` addresses (pod name, sandbox id, or SSH directory) and, on Kubernetes, the assigned node.
+    pub async fn ready(&self, created: String, on_pending: impl FnMut(PodWait)) -> Result<(String, Option<String>)> {
         match self {
             Backend::Kube(k) => k.wait_running(&created, on_pending).await,
             Backend::Modal(m) => {
                 m.check_platform(&created).await?;
-                Ok(created)
+                Ok((created, None))
             }
-            Backend::Ssh(_) => Ok(created),
+            Backend::Ssh(_) => Ok((created, None)),
         }
     }
 
