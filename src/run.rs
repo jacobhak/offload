@@ -14,7 +14,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::signal::unix::{SignalKind, signal};
 
 pub struct Ctx {
@@ -161,6 +161,10 @@ enum Attempt {
     Preempted,
 }
 
+/// Lines `receive_script` prints on stdout as it enters each step after the transfer.
+const CHECKOUT_MARKER: &str = "offload:phase:checkout";
+const TOOLCHAIN_MARKER: &str = "offload:phase:toolchain";
+
 /// Writes the bundle from stdin, checks it out at the checkout path and installs the pinned toolchain.
 fn receive_script(id: &str) -> String {
     format!(
@@ -168,12 +172,14 @@ fn receive_script(id: &str) -> String {
 b=$(mktemp)
 trap 'rm -f "$b"' EXIT
 cat > "$b"
+echo {CHECKOUT_MARKER}
 mkdir -p "$OFFLOAD_WORKDIR"
 cd "$OFFLOAD_WORKDIR"
 git init -q
 git fetch -q "$b" refs/offload/snapshot/{id}:refs/offload/snapshot
 git checkout -q -f --detach refs/offload/snapshot
 if [ -f rust-toolchain.toml ]; then
+  echo {TOOLCHAIN_MARKER}
   log=$(mktemp)
   rustup toolchain install > "$log" 2>&1 || {{ cat "$log" >&2; exit 1; }}
 fi
@@ -540,8 +546,7 @@ async fn attempt(work: &RunWork<'_>, ctx: &Ctx, snap: &Snapshot, started: Starte
     let RunWork { command, fetch, live, track } = work;
     let Started { name, target: pod } = started;
     let repo = &ctx.repo;
-    track.phase(Phase::Upload);
-    receive(&ctx.backend, &pod, snap).await?;
+    receive(&ctx.backend, &pod, snap, track).await?;
 
     track.phase(Phase::Command);
     let (code, last) = stream(&ctx.backend, &pod, command, track).await?;
@@ -657,17 +662,29 @@ async fn fetch_path(backend: &Backend, pod: &str, scratch: &Path, index: usize, 
     Fetched::unpack(std::fs::File::open(archive)?, path, &scratch.join(format!("artifact-{index}")))
 }
 
-pub(crate) async fn receive(backend: &Backend, pod: &str, snap: &git::Snapshot) -> Result<()> {
+pub(crate) async fn receive(backend: &Backend, pod: &str, snap: &git::Snapshot, track: &Tracker) -> Result<()> {
+    track.phase(Phase::Upload);
     let args = ["sh".to_string(), "-c".to_string(), receive_script(&snap.id)];
     let bundle = std::fs::File::open(&snap.bundle).context("cannot open the snapshot bundle")?;
-    let out = backend
+    let mut child = backend
         .exec(pod, true, &args)
         .stdin(Stdio::from(bundle))
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?
-        .wait_with_output()
-        .await?;
+        .spawn()?;
+    let mut lines = BufReader::new(child.stdout.take().context("no stdout")?).split(b'\n');
+    // Stdout is read only for the markers and never forwarded.
+    let follow = async {
+        while let Some(line) = lines.next_segment().await? {
+            if line == CHECKOUT_MARKER.as_bytes() {
+                track.phase(Phase::Checkout);
+            } else if line == TOOLCHAIN_MARKER.as_bytes() {
+                track.phase(Phase::Toolchain);
+            }
+        }
+        Ok(())
+    };
+    let (out, ()) = tokio::try_join!(child.wait_with_output(), follow)?;
     if !out.status.success() {
         bail!("cannot copy the worktree into the job: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
