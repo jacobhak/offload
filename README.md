@@ -20,6 +20,22 @@ Read the [security notes](#security) before sending a repository to a remote mac
 
 ## Install
 
+[Releases](https://github.com/jacobhak/offload/releases) have statically linked binaries for Linux x86_64 and arm64,
+and binaries for macOS on Apple Silicon. With the [GitHub CLI](https://cli.github.com/) (a version with
+`gh attestation`):
+
+```sh
+tag=v0.1.0
+name=offload-$tag-x86_64-unknown-linux-musl  # or aarch64-unknown-linux-musl, aarch64-apple-darwin
+gh release download "$tag" -R jacobhak/offload -p "$name.tar.gz" -p SHA256SUMS
+shasum -a 256 --check --ignore-missing SHA256SUMS
+gh attestation verify "$name.tar.gz" -R jacobhak/offload
+tar -xzf "$name.tar.gz"
+mkdir -p ~/.local/bin && install -m 755 "$name/offload" ~/.local/bin/offload
+```
+
+Or build from source:
+
 ```sh
 cargo install --locked --git https://github.com/jacobhak/offload
 ```
