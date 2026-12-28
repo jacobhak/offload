@@ -267,6 +267,7 @@ tmp="$OFFLOAD_CACHE_DIR/$gen"
 link="$OFFLOAD_CACHE_DIR/.link.{id}"
 prev=$(readlink "$OFFLOAD_CACHE_DIR/current" 2>/dev/null || true)
 rm -rf "$tmp" "$link"
+trap 'rm -rf "$tmp" "$link"' EXIT
 mkdir -p "$tmp"
 copied=0
 for p in {paths}; do
@@ -279,8 +280,10 @@ done
 if [ "$copied" -eq 1 ]; then
   ln -s "$gen" "$link"
   mv -fT "$link" "$OFFLOAD_CACHE_DIR/current"
+  trap - EXIT
 else
   rm -rf "$tmp" "$OFFLOAD_CACHE_DIR/current"
+  trap - EXIT
 fi
 for d in "$OFFLOAD_CACHE_DIR"/gen.*; do
   [ -d "$d" ] || continue
