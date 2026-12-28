@@ -48,6 +48,11 @@ kubectl label node <node>... offload/build=true
 Jobs tolerate the taint `offload/build=dedicated:NoSchedule` by default, so dedicated build nodes can carry it to
 keep other pods off. Size the quota in the manifest to your nodes.
 
+With `cache_host_path`, also apply [deploy/cache-prune.yml](../deploy/cache-prune.yml): the kubelet does not count a
+`hostPath` toward the node's storage, so an unbounded cache fills the node until pods are evicted for DiskPressure.
+It keeps the cache under `CAP_GB` (40 by default) on every build node, removing the least recently used worktree
+keys first and never one used in the last 2 hours. Set the cap well below the node's free space.
+
 Then write the client's kubeconfig from the service account's token:
 
 ```sh

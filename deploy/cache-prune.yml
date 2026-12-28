@@ -1,0 +1,76 @@
+# Keeps the node-local `cache_host_path` (here /var/cache/offload) under a size cap on every build node. The cache is
+# a hostPath, so the kubelet neither schedules nor evicts by it: without a cap it fills the node filesystem until
+# the kubelet evicts pods for DiskPressure.
+#
+# Every 10 minutes: worktree keys unused for 7 days go; then, while the cache is over CAP_GB, the least recently
+# used key goes. A key used in the last 2 hours is never removed, so a running job keeps its cache.
+#
+#   kubectl apply -f deploy/cache-prune.yml
+#
+# hostPath needs `privileged` pod security, so this runs in its own namespace rather than `offload`.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: offload-cache
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: offload-cache-prune
+  namespace: offload-cache
+spec:
+  selector:
+    matchLabels:
+      app: offload-cache-prune
+  template:
+    metadata:
+      labels:
+        app: offload-cache-prune
+    spec:
+      automountServiceAccountToken: false
+      # Evicted last under node pressure, when it is needed most.
+      priorityClassName: system-node-critical
+      nodeSelector:
+        offload/build: "true"
+      tolerations:
+        - key: offload/build
+          operator: Exists
+      containers:
+        - name: prune
+          image: alpine:3.21
+          env:
+            - name: CAP_GB
+              value: "40"
+          command:
+            - sh
+            - -c
+            - |
+              set -u
+              cap=$((CAP_GB * 1024 * 1024))
+              while :; do
+                find /cache -mindepth 1 -maxdepth 1 -type d -mtime +7 -print -exec rm -rf {} +
+                fresh=$(($(date +%s) - 7200))
+                while [ "$(du -sk /cache | cut -f1)" -gt "$cap" ]; do
+                  oldest=$(for d in /cache/*/; do [ -d "$d" ] && echo "$(stat -c %Y "$d") ${d%/}"; done | sort -n | head -1)
+                  [ -n "$oldest" ] || break
+                  [ "${oldest%% *}" -lt "$fresh" ] || break
+                  echo "over ${CAP_GB}G: removing ${oldest#* }"
+                  rm -rf "${oldest#* }"
+                done
+                sleep 600
+              done
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+              ephemeral-storage: 1Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - mountPath: /cache
+              name: cache
+      volumes:
+        - name: cache
+          hostPath:
+            path: /var/cache/offload
+            type: DirectoryOrCreate
