@@ -2,8 +2,9 @@
 # a hostPath, so the kubelet neither schedules nor evicts by it: without a cap it fills the node filesystem until
 # the kubelet evicts pods for DiskPressure.
 #
-# Every 10 minutes: worktree keys unused for 7 days go; then, while the cache is over CAP_GB, the least recently
-# used key goes. A key used in the last 2 hours is never removed, so a running job keeps its cache.
+# Every minute: worktree keys unused for 7 days go; non-current generations (superseded `prev` or aborted saves)
+# older than 10 minutes go; then, while the cache is over CAP_GB, the least recently saved key older than 10
+# minutes goes (jobs only read or write the cache during restore/save, not while running).
 #
 #   kubectl apply -f deploy/cache-prune.yml
 #
@@ -48,16 +49,33 @@ spec:
               set -u
               cap=$((CAP_GB * 1024 * 1024))
               while :; do
+                now=$(date +%s)
+                grace=$((now - 600))
                 find /cache -mindepth 1 -maxdepth 1 -type d -mtime +7 -print -exec rm -rf {} +
-                fresh=$(($(date +%s) - 7200))
+                for d in /cache/*/; do
+                  [ -d "$d" ] || continue
+                  cur=$(readlink "${d}current" 2>/dev/null || true)
+                  for g in "${d}"gen.* "${d}".link.*; do
+                    [ -e "$g" ] || [ -L "$g" ] || continue
+                    base=$(basename "$g")
+                    [ "$base" = "$cur" ] && continue
+                    [ "$(stat -c %Y "$g" 2>/dev/null || echo "$now")" -lt "$grace" ] || continue
+                    echo "stale gen: removing $g"
+                    rm -rf "$g"
+                  done
+                done
                 while [ "$(du -sk /cache | cut -f1)" -gt "$cap" ]; do
-                  oldest=$(for d in /cache/*/; do [ -d "$d" ] && echo "$(stat -c %Y "$d") ${d%/}"; done | sort -n | head -1)
+                  oldest=$(for d in /cache/*/; do
+                    [ -d "$d" ] || continue
+                    ts=$(stat -c %Y "${d}current" 2>/dev/null || stat -c %Y "$d")
+                    echo "$ts ${d%/}"
+                  done | sort -n | head -1)
                   [ -n "$oldest" ] || break
-                  [ "${oldest%% *}" -lt "$fresh" ] || break
+                  [ "${oldest%% *}" -lt "$grace" ] || break
                   echo "over ${CAP_GB}G: removing ${oldest#* }"
                   rm -rf "${oldest#* }"
                 done
-                sleep 600
+                sleep 60
               done
           resources:
             requests:
