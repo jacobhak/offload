@@ -592,10 +592,40 @@ fn json_run_streams_both_pipes_before_the_command_can_exit() {
     assert_eq!(events.last().unwrap()["outcome"], "succeeded");
     assert_eq!(events[events.len() - 2]["phase"], "cleanup");
     assert_eq!(events[0]["run_id"], env.report("history")[0]["id"]);
+    assert!(env.report("history")[0]["first_output_ms"].as_u64().is_some());
     let ledger = std::fs::read(env.database()).unwrap();
     for marker in [b"output-marker".as_slice(), b"mixed-marker"] {
         assert!(!ledger.windows(marker.len()).any(|window| window == marker));
     }
+}
+
+#[test]
+fn first_output_is_recorded_for_raw_stderr_but_not_for_status_or_silence() {
+    let env = Env::new();
+    let out = env.run(&[("LC_ALL", "POSIX")], &["sh", "-c", "printf '\\000\\377' >&2; test \"$LC_ALL\" = POSIX"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(out.stderr, b"\x00\xff");
+    assert!(out.stdout.is_empty());
+    let history = env.report("history");
+    assert!(history[0]["first_output_ms"].as_u64().is_some());
+    assert!(history[0]["attempts"][0]["execution_ms"].as_u64().is_some());
+
+    let out = env.run(&[], &["sh", "-c", "exit 7"]);
+    assert_eq!(out.status.code(), Some(7));
+    assert!(stderr(&out).contains("command terminated with exit code 7"));
+    let history = env.report("history");
+    assert!(history[0]["first_output_ms"].is_null());
+    assert!(history[0]["attempts"][0]["execution_ms"].as_u64().is_some());
+
+    let out = env.run(&[], &["sh", "-c", "kill -TERM $$"]);
+    assert_eq!(out.status.code(), Some(143), "{}", stderr(&out));
+
+    let out = env.run(&[("FAKE_DROP", "1")], &["true"]);
+    assert!(stderr(&out).contains("lost connection to pod"));
+    let history = env.report("history");
+    assert!(history[0]["first_output_ms"].is_null());
+    assert!(history[0]["attempts"][0]["execution_ms"].is_null());
+    assert!(history[0]["attempts"][0]["observed"].is_null());
 }
 
 #[test]
@@ -677,6 +707,22 @@ fn the_ledger_keeps_only_private_metadata_and_timings() {
     assert!(run["finished_at_ms"].as_i64().unwrap() >= run["started_at_ms"].as_i64().unwrap());
     let phase_ms: i64 = run["phases"].as_array().unwrap().iter().map(|p| p["duration_ms"].as_i64().unwrap()).sum();
     assert!(phase_ms <= run["duration_ms"].as_i64().unwrap());
+    assert!(run["first_output_ms"].as_i64().unwrap() <= run["duration_ms"].as_i64().unwrap());
+    let attempt = &run["attempts"][0];
+    assert_eq!(attempt["backend"], "kubernetes");
+    assert_eq!(attempt["worker"], "worker");
+    assert_eq!(attempt["target"], format!("{}-pod", attempt["job"].as_str().unwrap()));
+    assert_eq!(attempt["requested"]["memory_mib"], 6144);
+    assert!(attempt["requested"]["cpu_limit"].is_null());
+    if let Ok(version) = Command::new("/usr/bin/time").arg("--version").output()
+        && version.status.success()
+        && stdout(&version).to_ascii_lowercase().contains("gnu")
+    {
+        let usage = &attempt["observed"];
+        assert!(usage["cpu_user_ms"].as_u64().is_some());
+        assert!(usage["cpu_system_ms"].as_u64().is_some());
+        assert!(usage["peak_rss_bytes"].as_u64().is_some());
+    }
 
     let db = env.database();
     assert_eq!(db.parent().unwrap().metadata().unwrap().permissions().mode() & 0o777, 0o700);
@@ -1242,7 +1288,7 @@ fn waiting_for_capacity_is_announced_once() {
 fn kubernetes_queue_ends_at_assignment_before_container_startup() {
     let env = Env::new();
     let gate = env.state().join("ready");
-    let mut cmd = env.command("run", &[("FAKE_PENDING_GATE", gate.to_str().unwrap())], &["true"]);
+    let mut cmd = env.command("run", &[("FAKE_PENDING_GATE", gate.to_str().unwrap())], &["echo", "ready"]);
     let child = PendingRun(Some(cmd.stderr(Stdio::piped()).spawn().unwrap()));
     await_polls(&env, 2);
     assert_eq!(phases(&env.report("ps")[0]).last(), Some(&"kubernetes_queue"));
@@ -1263,7 +1309,10 @@ fn kubernetes_queue_ends_at_assignment_before_container_startup() {
     let run = &history[0];
     assert_eq!(phases(run).iter().filter(|&&p| p == "kubernetes_queue").count(), 1);
     let queue = run["phases"].as_array().unwrap().iter().find(|p| p["phase"] == "kubernetes_queue").unwrap();
-    assert!(queue["duration_ms"].as_i64().unwrap() > 0);
+    let queue_ms = queue["duration_ms"].as_u64().unwrap();
+    assert!(queue_ms > 0);
+    assert!(run["first_output_ms"].as_u64().unwrap() >= queue_ms);
+    assert!(run["attempts"][0]["execution_ms"].as_u64().unwrap() + queue_ms <= run["duration_ms"].as_u64().unwrap());
 }
 
 #[test]
@@ -1302,6 +1351,12 @@ fn a_preempted_job_runs_again_once() {
     let phases = phases(&history[0]);
     assert_eq!(phases.iter().filter(|&&phase| phase == "command").count(), 2);
     assert!(phases.contains(&"retry_cleanup"));
+    let attempts = history[0]["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_ne!(attempts[0]["job"], attempts[1]["job"]);
+    assert!(attempts[0]["execution_ms"].is_null());
+    assert!(attempts[1]["execution_ms"].as_u64().is_some());
+    assert!(history[0]["first_output_ms"].as_u64().is_some());
 }
 
 /// A repository that pins a toolchain, and a `PATH` on which `rustup` is `script`.
@@ -1368,6 +1423,9 @@ fn a_failed_toolchain_setup_is_reported_before_the_command_runs() {
     );
     let history = env.report("history");
     assert_eq!(history[0]["outcome"], "error");
+    assert!(history[0]["first_output_ms"].is_null());
+    assert!(history[0]["attempts"][0]["checkout_ms"].as_u64().is_some());
+    assert!(history[0]["attempts"][0]["execution_ms"].is_null());
     assert_eq!(
         phases(&history[0]),
         ["prepare", "snapshot", "base_lookup", "start", "upload", "checkout", "toolchain", "cleanup"]
@@ -1461,6 +1519,12 @@ fn warm_publishes_a_base_that_later_runs_start_from() {
     let notice = format!("offload: starting from the base of {}", &warmed[..12]);
     assert!(stderr(&out).contains(&notice), "{}", stderr(&out));
     let history = env.report("history");
+    let run = history.as_array().unwrap().iter().find(|row| row["kind"] == "run").unwrap();
+    let attempt = &run["attempts"][0];
+    assert_eq!(attempt["backend"], "modal");
+    assert_eq!(attempt["worker"], "sb-fake");
+    assert_eq!(attempt["warm_base"], "im-0");
+    assert!(attempt["cache_restore_ms"].is_null());
     let warm = history.as_array().unwrap().iter().find(|row| row["kind"] == "warm").unwrap();
     assert_eq!(warm["destination"], "modal");
     assert_eq!(warm["outcome"], "succeeded");
@@ -1776,9 +1840,15 @@ fn limited_ssh_confirms_normal_cleanup_but_a_client_deadline_is_not_a_remote_sto
 fn a_version_one_ledger_preserves_history_when_limits_are_enabled() {
     let env = Env::new();
     assert!(env.run(&[], &["true"]).status.success());
-    let original = env.report("history");
+    let mut original = env.report("history");
+    original[0]["attempts"] = json!([]);
+    original[0]["first_output_ms"] = Value::Null;
     let db = rusqlite::Connection::open(env.database()).unwrap();
-    db.execute_batch("DROP TABLE observations; DROP TABLE reservations; PRAGMA user_version = 1;").unwrap();
+    db.execute_batch(
+        "DROP TABLE attempts; ALTER TABLE runs DROP COLUMN first_output_ms;
+         DROP TABLE observations; DROP TABLE reservations; PRAGMA user_version = 1;",
+    )
+    .unwrap();
     env.write_config(&env.limited_config("kubernetes"));
     let out = env.limited("run", &[], &["true"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
@@ -2578,9 +2648,15 @@ fn untrusted_or_unavailable_policy_is_not_run_and_warm_is_never_observed() {
 fn explain_migrates_a_version_two_ledger_and_rejects_unknown_ids() {
     let env = Env::new();
     assert!(env.run(&[], &["true"]).status.success());
-    let original = env.report("history");
+    let mut original = env.report("history");
+    original[0]["attempts"] = json!([]);
+    original[0]["first_output_ms"] = Value::Null;
     let db = rusqlite::Connection::open(env.database()).unwrap();
-    db.execute_batch("DROP TABLE observations; PRAGMA user_version = 2;").unwrap();
+    db.execute_batch(
+        "DROP TABLE attempts; ALTER TABLE runs DROP COLUMN first_output_ms;
+         DROP TABLE observations; PRAGMA user_version = 2;",
+    )
+    .unwrap();
     let explanation = env.explain(&original[0]["id"]);
     assert_eq!(explanation["destination"], "kubernetes");
     assert_eq!(explanation["observations"], json!([]));
@@ -2687,6 +2763,12 @@ fn named_ssh_selects_the_host_and_checks_os_and_arch_before_upload() {
         assert!(out.status.success(), "{}", stderr(&out));
         assert_eq!(env.read("ignored.txt").trim(), target);
         assert!(env.ssh_jobs().is_empty());
+        let history = env.report("history");
+        let attempt = &history[0]["attempts"][0];
+        assert_eq!(attempt["backend"], "ssh");
+        assert_eq!(attempt["worker"], format!("ssh-{}", if target == "linux" { "linux" } else { "mac" }));
+        assert!(attempt["requested"]["cpu"].is_null());
+        assert!(attempt["requested"]["memory_mib"].is_null());
     }
     let hosts = std::fs::read_to_string(env.ssh_dir().join("calls")).unwrap();
     assert_eq!(hosts.lines().collect::<std::collections::BTreeSet<_>>(), ["ssh-linux", "ssh-mac"].into());
@@ -3264,4 +3346,14 @@ fn kube_host_path_cache_and_soft_node_affinity() {
     assert!(r4.status.success(), "{}", stderr(&r4));
     let job4: Value = serde_json::from_str(&std::fs::read_to_string(env.state().join("job.json")).unwrap()).unwrap();
     assert!(job4["spec"]["template"]["spec"].get("volumes").is_none());
+    let history = env.report("history");
+    let uncached = &history[0]["attempts"][0];
+    let cached = &history[1]["attempts"][0];
+    assert_eq!(cached["worker"], "node-a");
+    assert!(cached["checkout_ms"].as_u64().is_some());
+    assert!(cached["cache_restore_ms"].as_u64().is_some());
+    assert!(phases(&history[1]).contains(&"cache_restore"));
+    assert!(uncached["checkout_ms"].as_u64().is_some());
+    assert!(uncached["cache_restore_ms"].is_null());
+    assert!(!phases(&history[0]).contains(&"cache_restore"));
 }

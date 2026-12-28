@@ -77,7 +77,7 @@ impl Modal {
     }
 
     /// Creates the sandbox; returns its id.
-    pub async fn create(&self, job: &Job<'_>) -> Result<String> {
+    pub async fn create(&self, job: &Job<'_>) -> Result<(String, bool)> {
         let r = job.resources;
         let mut args: Vec<String> =
             ["create", "--name", job.name, "--image", job.image, "--workdir", job.workdir].map(String::from).into();
@@ -109,11 +109,13 @@ impl Modal {
         if !out.status.success() {
             bail!("cannot start the job");
         }
-        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut lines = stdout.trim().lines();
+        let id = lines.next().unwrap_or_default();
         if !id.starts_with("sb-") || !id[3..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || id.len() <= 3 {
             bail!("create did not return a sandbox id");
         }
-        Ok(id)
+        Ok((id.into(), lines.next() == Some("warm-base")))
     }
 
     pub async fn check_platform(&self, id: &str) -> Result<()> {

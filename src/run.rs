@@ -7,7 +7,7 @@ use crate::job;
 use crate::kube::PodWait;
 use crate::policy::{Decision, Evaluator, INTERVAL, RouteAction, Sample, Stage, Waits};
 use crate::port::{PortSpec, validate_ports};
-use crate::state::{Completion, Outcome, Phase, Tracker};
+use crate::state::{CommandUsage, Completion, Outcome, Phase, Tracker};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -97,9 +97,22 @@ impl Ctx {
             track.set_job(job.name)?;
         }
         live.lock().unwrap().job = Some(RemoteJob { name: job.name.into(), created: None });
-        let created = self.backend.create(job).await?;
+        let (created, used_base) = self
+            .backend
+            .create(job, |duration| {
+                if let Some(duration) = duration {
+                    track.cache_restore(duration);
+                    track.phase(Phase::Start);
+                } else {
+                    track.phase(Phase::CacheRestore);
+                }
+            })
+            .await?;
         if let Some(remote) = &mut live.lock().unwrap().job {
             remote.created = Some(created.clone());
+        }
+        if let Some(worker) = self.backend.worker(&created) {
+            track.worker(&created, Some(worker), job.base.filter(|_| used_base));
         }
         let mut queued = false;
         let ready = self
@@ -115,6 +128,12 @@ impl Ctx {
             .await;
         self.waits.set_wait(None);
         let (target, node) = ready?;
+        if queued {
+            track.phase(Phase::Start);
+        }
+        if matches!(self.backend, Backend::Kube(_)) {
+            track.worker(&target, node.as_deref(), None);
+        }
         if let Some(node) = node
             && job.cache.is_some()
             && self.backend.kube_cache_enabled()
@@ -172,11 +191,14 @@ enum Attempt {
 /// Lines `receive_script` prints on stdout as it enters each step after the transfer.
 const CHECKOUT_MARKER: &str = "offload:phase:checkout";
 const TOOLCHAIN_MARKER: &str = "offload:phase:toolchain";
+const CHECKOUT_DONE: &str = "offload:done:checkout";
+const CACHE_RESTORE_START: &str = "offload:phase:cache_restore";
+const CACHE_RESTORE_DONE: &str = "offload:done:cache_restore";
 
 /// Writes the bundle from stdin, checks it out at the checkout path, restores any cached build paths,
 /// and installs the pinned toolchain.
 fn receive_script(id: &str, cache_paths: &[String]) -> String {
-    let mut cache_section = String::new();
+    let mut cache_section = format!("echo {CHECKOUT_DONE}\n");
     if !cache_paths.is_empty() {
         let excludes = cache_paths
             .iter()
@@ -187,7 +209,10 @@ fn receive_script(id: &str, cache_paths: &[String]) -> String {
         cache_section = format!(
             r#"if [ -n "${{OFFLOAD_INPLACE:-}}" ]; then
   git clean -q -fdx {excludes}
-elif [ -n "${{OFFLOAD_CACHE_DIR:-}}" ]; then
+fi
+echo {CHECKOUT_DONE}
+if [ -z "${{OFFLOAD_INPLACE:-}}" ] && [ -n "${{OFFLOAD_CACHE_DIR:-}}" ]; then
+  echo {CACHE_RESTORE_START}
   src=$(readlink -f "$OFFLOAD_CACHE_DIR/current" 2>/dev/null || true)
   if [ -n "$src" ] && [ -d "$src" ]; then
     for p in {paths}; do
@@ -210,6 +235,7 @@ elif [ -n "${{OFFLOAD_CACHE_DIR:-}}" ]; then
       fi
     done
   fi
+  echo {CACHE_RESTORE_DONE}
 fi
 "#
         );
@@ -297,6 +323,39 @@ done
 }
 
 const RUN_SCRIPT: &str = r#"cd "$OFFLOAD_WORKDIR" && exec "$@""#;
+
+// The stderr relay proves that a byte came from the remote command, not the transport.
+fn traced_run_script(token: &str) -> String {
+    format!(
+        r#"cd "$OFFLOAD_WORKDIR" || exit
+fallback() {{ printf '\036{token}:stdout\n'; exec "$@"; }}
+command -v dd >/dev/null 2>&1 || fallback "$@"
+trace=$(mktemp -d 2>/dev/null) || fallback "$@"
+trap 'rm -rf "$trace"' EXIT
+mkfifo "$trace/stderr" 2>/dev/null || {{ rm -rf "$trace"; fallback "$@"; }}
+(
+  dd bs=1 count=1 of="$trace/first" 2>/dev/null
+  if [ -s "$trace/first" ]; then
+    printf '\036{token}:stderr\n'
+    cat "$trace/first" -
+  fi
+) < "$trace/stderr" >&2 &
+relay=$!
+if [ -x /usr/bin/time ] && /usr/bin/time --version 2>/dev/null | LC_ALL=C grep -Eq '^time \(GNU|^GNU time'; then
+  printf '\036{token}:stdout\n'
+  /usr/bin/time -o "$trace/usage" -f '%U %S %M' -- "$@" 2> "$trace/stderr"
+else
+  printf '\036{token}:stdout\n'
+  (exec "$@") 2> "$trace/stderr"
+fi
+rc=$?
+wait "$relay"
+usage=
+if [ -s "$trace/usage" ]; then usage=$(tail -n 1 "$trace/usage"); fi
+printf '\036{token}:finished %s\n' "$usage"
+exit "$rc""#
+    )
+}
 
 pub struct Fetch {
     pub on_success: Vec<String>,
@@ -640,6 +699,21 @@ impl RunWork<'_> {
             ports: &remote_ports,
             cache,
         };
+        let r = job.resources;
+        let scheduled = !matches!(ctx.backend, Backend::Ssh(_));
+        self.track.attempt(
+            &ctx.destination,
+            ctx.backend.name(),
+            &name,
+            &serde_json::json!({
+                "cpu": scheduled.then_some(r.cpu),
+                "cpu_limit": matches!(ctx.backend, Backend::Modal(_)).then(|| r.cpu.max(f64::from(r.cargo_jobs))),
+                "memory_mib": scheduled.then_some(r.memory_mib),
+                "ephemeral_storage": matches!(ctx.backend, Backend::Kube(_)).then_some(&r.ephemeral_storage),
+                "cargo_jobs": r.cargo_jobs,
+                "timeout_secs": (scheduled || ctx.limits.is_some()).then_some(r.timeout),
+            }),
+        );
         self.track.phase(Phase::Start);
         let target = ctx.start(&job, self.live, self.track).await?;
         Ok(Started { name, target })
@@ -839,9 +913,22 @@ pub(crate) async fn receive(
     let mut lines = BufReader::new(child.stdout.take().context("no stdout")?).split(b'\n');
     // Stdout is read only for the markers and never forwarded.
     let follow = async {
+        let (mut checkout, mut cache) = (None::<Instant>, None::<Instant>);
         while let Some(line) = lines.next_segment().await? {
             if line == CHECKOUT_MARKER.as_bytes() {
+                checkout = Some(Instant::now());
                 track.phase(Phase::Checkout);
+            } else if line == CHECKOUT_DONE.as_bytes() {
+                if let Some(started) = checkout.take() {
+                    track.checkout(started.elapsed());
+                }
+            } else if line == CACHE_RESTORE_START.as_bytes() {
+                cache = Some(Instant::now());
+                track.phase(Phase::CacheRestore);
+            } else if line == CACHE_RESTORE_DONE.as_bytes() {
+                if let Some(started) = cache.take() {
+                    track.cache_restore(started.elapsed());
+                }
             } else if line == TOOLCHAIN_MARKER.as_bytes() {
                 track.phase(Phase::Toolchain);
             }
@@ -855,47 +942,133 @@ pub(crate) async fn receive(
     Ok(())
 }
 
+struct CommandPipe<R> {
+    reader: R,
+    marker: Option<String>,
+    pending: Vec<u8>,
+    eof: bool,
+}
+
+impl<R: AsyncReadExt + Unpin> CommandPipe<R> {
+    fn new(reader: R, token: Option<&str>) -> Self {
+        Self { reader, marker: token.map(|token| format!("\x1e{token}:")), pending: Vec::new(), eof: false }
+    }
+
+    // Control records are short and independently framed; command data need not be UTF-8 or line-buffered.
+    async fn next(&mut self) -> Result<Option<(bool, Vec<u8>)>> {
+        loop {
+            if !self.pending.is_empty() {
+                let n = self.pending.len();
+                let mut data = n;
+                if let Some(marker) = &self.marker {
+                    let marker = marker.as_bytes();
+                    if let Some(start) = self.pending.windows(marker.len()).position(|w| w == marker) {
+                        if start != 0 {
+                            data = start;
+                        } else if let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
+                            let mut frame: Vec<_> = self.pending.drain(..=end).collect();
+                            frame.pop();
+                            frame.drain(..marker.len());
+                            return Ok(Some((true, frame)));
+                        } else if !self.eof && n < 128 {
+                            data = 0;
+                        }
+                    } else if !self.eof {
+                        let partial =
+                            (1..marker.len().min(n + 1)).rev().find(|&len| self.pending.ends_with(&marker[..len]));
+                        data -= partial.unwrap_or(0);
+                    }
+                }
+                if data != 0 {
+                    return Ok(Some((false, self.pending.drain(..data).collect())));
+                }
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            let mut buf = [0; 8192];
+            let n = self.reader.read(&mut buf).await?;
+            self.eof = n == 0;
+            self.pending.extend_from_slice(&buf[..n]);
+        }
+    }
+}
+
+fn command_usage(frame: &[u8]) -> Option<CommandUsage> {
+    fn cpu_ms(s: &str) -> Option<u64> {
+        let secs: f64 = s.replace(',', ".").parse().ok()?;
+        (secs.is_finite() && secs >= 0.0).then(|| (secs * 1000.0).round() as u64)
+    }
+    let mut parts = std::str::from_utf8(frame).ok()?.split_ascii_whitespace();
+    let usage = CommandUsage {
+        cpu_user_ms: cpu_ms(parts.next()?)?,
+        cpu_system_ms: cpu_ms(parts.next()?)?,
+        peak_rss_bytes: parts.next()?.parse::<u64>().ok()?.checked_mul(1024)?,
+    };
+    parts.next().is_none().then_some(usage)
+}
+
 /// Keeps the last stderr line because it tells whether the command ended or the connection did.
 pub(crate) async fn stream(backend: &Backend, pod: &str, command: &[String], track: &Tracker) -> Result<(i32, String)> {
-    let mut args: Vec<String> = ["sh", "-c", RUN_SCRIPT, "sh"].map(String::from).to_vec();
+    let token = track.tracing_attempt().then(|| track.id());
+    let script = token.map_or_else(|| RUN_SCRIPT.into(), traced_run_script);
+    let mut args = vec!["sh".into(), "-c".into(), script, "sh".into()];
     args.extend(backend.wrapper().iter().chain(command).cloned());
     let mut child = backend
         .exec(pod, false, &args)
         .stdin(Stdio::null())
-        .stdout(if track.json() { Stdio::piped() } else { Stdio::inherit() })
+        .stdout(if track.json() || token.is_some() { Stdio::piped() } else { Stdio::inherit() })
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut err = child.stderr.take().context("no stderr")?;
+    let mut err = CommandPipe::new(child.stderr.take().context("no stderr")?, token);
     let stdout = child.stdout.take();
     let copy_stdout = async {
-        if let Some(mut out) = stdout {
-            let mut buf = [0; 8192];
-            loop {
-                let n = out.read(&mut buf).await?;
-                if n == 0 {
-                    break;
+        if let Some(stdout) = stdout {
+            let mut pipe = CommandPipe::new(stdout, token);
+            let mut out = tokio::io::stdout();
+            let mut started = None::<Instant>;
+            while let Some((control, bytes)) = pipe.next().await? {
+                if control {
+                    if bytes == b"stdout" {
+                        started = Some(Instant::now());
+                    } else if let (Some(started), Some(usage)) = (started, bytes.strip_prefix(b"finished ")) {
+                        track.execution(started.elapsed(), command_usage(usage).as_ref());
+                    }
+                    continue;
                 }
-                track.output(Some("stdout"), &buf[..n]);
+                if started.is_some() {
+                    track.first_output();
+                }
+                if track.json() {
+                    track.output(Some("stdout"), &bytes);
+                } else {
+                    out.write_all(&bytes).await?;
+                    out.flush().await?;
+                }
             }
         }
         Ok::<(), anyhow::Error>(())
     };
     let copy_stderr = async {
         let mut out = tokio::io::stderr();
-        let (mut buf, mut line, mut last) = ([0u8; 8192], Vec::new(), String::new());
-        loop {
-            let n = err.read(&mut buf).await?;
-            if n == 0 {
-                break;
+        let (mut line, mut last) = (Vec::new(), String::new());
+        let mut command_output_follows = false;
+        while let Some((control, bytes)) = err.next().await? {
+            if control {
+                command_output_follows |= bytes == b"stderr";
+                continue;
+            }
+            if std::mem::take(&mut command_output_follows) {
+                track.first_output();
             }
             if track.json() {
                 // The backend writes its own diagnostics into the same pipe as the command's stderr.
-                track.output(None, &buf[..n]);
+                track.output(None, &bytes);
             } else {
-                out.write_all(&buf[..n]).await?;
+                out.write_all(&bytes).await?;
                 out.flush().await?;
             }
-            for &b in &buf[..n] {
+            for b in bytes {
                 if b == b'\n' {
                     if !line.is_empty() {
                         last = String::from_utf8_lossy(&line).into_owned();

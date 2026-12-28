@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
@@ -75,6 +76,10 @@ impl Ssh {
         cmd
     }
 
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
     pub fn wrapper(&self) -> &[String] {
         &self.wrapper
     }
@@ -101,7 +106,7 @@ impl Ssh {
     }
 
     /// Creates the job directory and its `env`; returns `<dir>/<name>`, which `exec` addresses.
-    pub async fn create(&self, job: &Job<'_>) -> Result<String> {
+    pub async fn create(&self, job: &Job<'_>, mut on_cache: impl FnMut(Option<Duration>)) -> Result<String> {
         let j = self.job_dir(job.name);
         let mut env = format!(
             "export OFFLOAD_JOB_DIR={j}\n\
@@ -128,7 +133,7 @@ impl Ssh {
                 r#"cp --reflink=auto -a "$W/work/$p" "$J/work/$p" 2>/dev/null || cp -a "$W/work/$p" "$J/work/$p" 2>/dev/null || true"#
             };
             format!(
-                "; W={w}; mkdir -p \"$W\"; \
+                "; printf '%s\\n' offload:cache:start; W={w}; mkdir -p \"$W\"; \
                  if [ -d \"$W/lock\" ]; then \
                    owner=$(cat \"$W/lock/owner\" 2>/dev/null || true); \
                    if [ -n \"$owner\" ] && [ ! -d {base_dir}/\"$owner\" ]; then rm -rf \"$W/lock\"; fi; \
@@ -144,7 +149,7 @@ impl Ssh {
                        mkdir -p \"$J/work/$(dirname \"$p\")\" && {clone_cmd}; \
                      fi; \
                    done; \
-                 fi",
+                 fi; rc=$?; printf '%s\\n' offload:cache:end; exit \"$rc\"",
                 quote(job.name),
                 quote(&inplace_env),
             )
@@ -155,7 +160,7 @@ impl Ssh {
         let mut child = self
             .command(&remote)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("cannot run {}", self.bin))?;
@@ -163,7 +168,22 @@ impl Ssh {
         // A refused connection closes the pipe before the write; the exit status says why.
         let _ = stdin.write_all(env.as_bytes()).await;
         drop(stdin);
-        let out = child.wait_with_output().await?;
+        let mut lines = BufReader::new(child.stdout.take().context("no stdout")?).split(b'\n');
+        let follow = async {
+            let mut start = None::<Instant>;
+            while let Some(line) = lines.next_segment().await? {
+                if line == b"offload:cache:start" {
+                    start = Some(Instant::now());
+                    on_cache(None);
+                } else if line == b"offload:cache:end"
+                    && let Some(start) = start.take()
+                {
+                    on_cache(Some(start.elapsed()));
+                }
+            }
+            Ok(())
+        };
+        let (out, ()) = tokio::try_join!(child.wait_with_output(), follow)?;
         if !out.status.success() {
             bail!("cannot reach {}: {}", self.host, String::from_utf8_lossy(&out.stderr).trim());
         }

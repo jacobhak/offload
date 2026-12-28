@@ -38,10 +38,11 @@ case $verb in
       shift
     done
     rm -rf "$d/work"
+    echo sb-fake
     if [ -n "$base" ] && [ -d "$d/images/$base" ]; then
       cp -a "$d/images/$base" "$d/work"
+      echo warm-base
     fi
-    echo sb-fake
     ;;
   exec)
     [ "${1:-}" != -i ] || shift
