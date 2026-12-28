@@ -72,6 +72,26 @@ const CACHE_NODES: &str = "
     ) STRICT;
     PRAGMA user_version = 4;
 ";
+const RUN_TRACES: &str = "
+    ALTER TABLE runs ADD COLUMN first_output_ms INTEGER;
+    CREATE TABLE attempts (
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        sequence INTEGER NOT NULL,
+        destination TEXT NOT NULL,
+        backend TEXT NOT NULL,
+        job TEXT NOT NULL,
+        target TEXT,
+        worker TEXT,
+        warm_base TEXT,
+        requested TEXT NOT NULL,
+        observed TEXT,
+        execution_ms INTEGER,
+        checkout_ms INTEGER,
+        cache_restore_ms INTEGER,
+        PRIMARY KEY (run_id, sequence)
+    ) STRICT;
+    PRAGMA user_version = 5;
+";
 
 pub enum Kind {
     Run,
@@ -89,6 +109,7 @@ pub enum Phase {
     Start,
     Upload,
     Checkout,
+    CacheRestore,
     Toolchain,
     Command,
     Results,
@@ -110,6 +131,7 @@ impl Phase {
             Self::Start => "start",
             Self::Upload => "upload",
             Self::Checkout => "checkout",
+            Self::CacheRestore => "cache_restore",
             Self::Toolchain => "toolchain",
             Self::Command => "command",
             Self::Results => "results",
@@ -206,7 +228,7 @@ impl Store {
         db.busy_timeout(BUSY_TIMEOUT)?;
         db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
         let version = |db: &Connection| db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0));
-        if version(&db)? < 4 {
+        if version(&db)? < 5 {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if version(&tx)? == 0 {
                 tx.execute_batch(SCHEMA)?;
@@ -220,9 +242,12 @@ impl Store {
             if version(&tx)? == 3 {
                 tx.execute_batch(CACHE_NODES)?;
             }
+            if version(&tx)? == 4 {
+                tx.execute_batch(RUN_TRACES)?;
+            }
             tx.commit()?;
         }
-        if version(&db)? != 4 {
+        if version(&db)? != 5 {
             bail!("unsupported state schema version");
         }
         let store = Self { dir: dir.to_path_buf(), db, retention_days: User::retention_days()? };
@@ -301,12 +326,10 @@ struct Recording {
 }
 
 impl Recording {
-    fn begin(kind: Kind, executable: &str, id: String) -> Result<Self> {
+    fn begin(kind: Kind, executable: &str, id: String, started: Instant, now: i64) -> Result<Self> {
         let mut store = Store::open()?;
         let path = store.lock_path(&id);
         let lock = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
-        let started = Instant::now();
-        let now = now_ms();
         let kind = match kind {
             Kind::Run => "run",
             Kind::Warm => "warm",
@@ -386,16 +409,27 @@ pub struct Tracker {
     events: Option<Events>,
     recording: RefCell<Option<Recording>>,
     warned: Cell<bool>,
+    attempt: Cell<i64>,
+    has_output: Cell<bool>,
 }
 
 impl Tracker {
     pub fn start(kind: Kind, executable: &str, json: bool) -> Self {
+        let started = Instant::now();
+        let now = now_ms();
         let id = uuid::Uuid::new_v4().simple().to_string();
         let events = json.then(Events::default);
-        let mut track = Self { id, events, recording: RefCell::new(None), warned: Cell::new(false) };
+        let mut track = Self {
+            id,
+            events,
+            recording: RefCell::new(None),
+            warned: Cell::new(false),
+            attempt: Cell::new(0),
+            has_output: Cell::new(false),
+        };
         track.emit(Event::Started);
         track.emit(Event::Phase { phase: Phase::Prepare.name() });
-        match Recording::begin(kind, executable, track.id.clone()) {
+        match Recording::begin(kind, executable, track.id.clone(), started, now) {
             Ok(recording) => *track.recording.get_mut() = Some(recording),
             Err(e) => track.warn(Err(e)),
         }
@@ -420,6 +454,76 @@ impl Tracker {
         if let Some(events) = &self.events {
             events.output(&self.id, stream, bytes);
         }
+    }
+
+    pub(crate) fn attempt(&self, destination: &str, backend: &str, job: &str, requested: &serde_json::Value) {
+        self.update(|r| {
+            let sequence = self.attempt.get() + 1;
+            r.store.db.execute(
+                "INSERT INTO attempts (run_id, sequence, destination, backend, job, requested)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![r.id, sequence, destination, backend, job, requested.to_string()],
+            )?;
+            self.attempt.set(sequence);
+            Ok(())
+        });
+    }
+
+    pub(crate) fn tracing_attempt(&self) -> bool {
+        self.attempt.get() != 0
+    }
+
+    pub(crate) fn worker(&self, target: &str, worker: Option<&str>, warm_base: Option<&str>) {
+        self.update(|r| {
+            r.store.db.execute(
+                "UPDATE attempts SET target = ?3, worker = ?4, warm_base = ?5 WHERE run_id = ?1 AND sequence = ?2",
+                params![r.id, self.attempt.get(), target, worker, warm_base],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub(crate) fn first_output(&self) {
+        let now = Instant::now();
+        if !self.has_output.replace(true) {
+            self.update(|r| {
+                r.store.db.execute(
+                    "UPDATE runs SET first_output_ms = ?2 WHERE id = ?1",
+                    params![r.id, millis(now - r.started)],
+                )?;
+                Ok(())
+            });
+        }
+    }
+
+    pub(crate) fn checkout(&self, duration: Duration) {
+        self.update(|r| {
+            r.store.db.execute(
+                "UPDATE attempts SET checkout_ms = ?3 WHERE run_id = ?1 AND sequence = ?2",
+                params![r.id, self.attempt.get(), millis(duration)],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub(crate) fn cache_restore(&self, duration: Duration) {
+        self.update(|r| {
+            r.store.db.execute(
+                "UPDATE attempts SET cache_restore_ms = ?3 WHERE run_id = ?1 AND sequence = ?2",
+                params![r.id, self.attempt.get(), millis(duration)],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub(crate) fn execution(&self, duration: Duration, observed: Option<&CommandUsage>) {
+        self.update(|r| {
+            r.store.db.execute(
+                "UPDATE attempts SET execution_ms = ?3, observed = ?4 WHERE run_id = ?1 AND sequence = ?2",
+                params![r.id, self.attempt.get(), millis(duration), observed.map(serde_json::to_string).transpose()?],
+            )?;
+            Ok(())
+        });
     }
 
     pub(crate) fn artifact(&self, path: &str, status: ArtifactStatus, error: Option<&anyhow::Error>) {
@@ -690,6 +794,31 @@ struct Run {
     exit_code: Option<i32>,
     reservation: Option<&'static str>,
     phases: Vec<PhaseRow>,
+    first_output_ms: Option<i64>,
+    attempts: Vec<AttemptRow>,
+}
+
+#[derive(Serialize)]
+struct AttemptRow {
+    sequence: i64,
+    destination: String,
+    backend: String,
+    job: String,
+    target: Option<String>,
+    worker: Option<String>,
+    warm_base: Option<String>,
+    requested: serde_json::Value,
+    observed: Option<serde_json::Value>,
+    execution_ms: Option<i64>,
+    checkout_ms: Option<i64>,
+    cache_restore_ms: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CommandUsage {
+    pub cpu_user_ms: u64,
+    pub cpu_system_ms: u64,
+    pub peak_rss_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -809,8 +938,33 @@ impl Store {
 
     fn runs(&self, active: bool) -> Result<Vec<Run>> {
         let mut query = self.db.prepare(
+            "SELECT run_id, sequence, a.destination, backend, job, target, worker, warm_base, requested,
+                    observed, execution_ms, checkout_ms, cache_restore_ms
+             FROM attempts a JOIN runs r ON r.id = a.run_id
+             WHERE (r.finished_at_ms IS NULL) = ?1 ORDER BY run_id, sequence",
+        )?;
+        let mut rows = query.query([active])?;
+        let mut attempts = BTreeMap::<String, Vec<AttemptRow>>::new();
+        while let Some(row) = rows.next()? {
+            attempts.entry(row.get(0)?).or_default().push(AttemptRow {
+                sequence: row.get(1)?,
+                destination: row.get(2)?,
+                backend: row.get(3)?,
+                job: row.get(4)?,
+                target: row.get(5)?,
+                worker: row.get(6)?,
+                warm_base: row.get(7)?,
+                requested: serde_json::from_str(row.get_ref(8)?.as_str()?)?,
+                observed: row.get::<_, Option<String>>(9)?.map(|s| serde_json::from_str(&s)).transpose()?,
+                execution_ms: row.get(10)?,
+                checkout_ms: row.get(11)?,
+                cache_restore_ms: row.get(12)?,
+            });
+        }
+        let mut query = self.db.prepare(
             "SELECT r.id, kind, executable, repo, worktree, COALESCE(a.destination, r.destination), r.started_at_ms,
-                    finished_at_ms, r.duration_ms, outcome, exit_code, phase, p.started_at_ms, p.duration_ms, a.occupied
+                    finished_at_ms, r.duration_ms, outcome, exit_code, phase, p.started_at_ms, p.duration_ms, a.occupied,
+                    r.first_output_ms
              FROM runs r JOIN phases p ON p.run_id = r.id LEFT JOIN reservations a ON a.run_id = r.id
              WHERE (finished_at_ms IS NULL) = ?1
              ORDER BY r.started_at_ms DESC, r.id DESC, p.sequence",
@@ -821,6 +975,7 @@ impl Store {
             let id: String = row.get(0)?;
             if !runs.last().is_some_and(|r| r.id == id) {
                 runs.push(Run {
+                    attempts: attempts.remove(&id).unwrap_or_default(),
                     id,
                     kind: row.get(1)?,
                     executable: row.get(2)?,
@@ -836,6 +991,7 @@ impl Store {
                         .get::<_, Option<bool>>(14)?
                         .map(|occupied| if occupied { "occupied" } else { "queued" }),
                     phases: Vec::new(),
+                    first_output_ms: row.get(15)?,
                 });
             }
             runs.last_mut().unwrap().phases.push(PhaseRow {

@@ -42,15 +42,19 @@ async def create(a):
         return sb
 
     named = modal.Image.from_name(a.image, environment_name=a.env)
+    used_base = False
     if a.base:
         try:
             sb = await start(modal.Image.from_id(a.base))
+            used_base = True
         except NotFoundError:
             print(f"offload: the base {a.base} is gone; starting from {a.image}", file=sys.stderr)
             sb = await start(named)
     else:
         sb = await start(named)
     print(sb.object_id)
+    if used_base:
+        print("warm-base")
     return 0
 
 

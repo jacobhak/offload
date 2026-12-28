@@ -6,6 +6,7 @@ use crate::ssh::Ssh;
 use anyhow::{Result, bail};
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
 
 /// Worktree-scoped incremental build cache settings for a job.
@@ -97,15 +98,31 @@ impl Backend {
         matches!(self, Backend::Ssh(_)) || self.kube_cache_enabled()
     }
 
-    /// Starts creation and returns the acknowledged resource's identity, before checking readiness.
-    pub async fn create(&self, job: &Job<'_>) -> Result<String> {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Kube(_) => "kubernetes",
+            Self::Modal(_) => "modal",
+            Self::Ssh(_) => "ssh",
+        }
+    }
+
+    pub(crate) fn worker<'a>(&'a self, target: &'a str) -> Option<&'a str> {
+        match self {
+            Self::Kube(_) => None,
+            Self::Modal(_) => Some(target),
+            Self::Ssh(ssh) => Some(ssh.host()),
+        }
+    }
+
+    /// Returns the acknowledged resource's identity and whether a warm image was used.
+    pub async fn create(&self, job: &Job<'_>, on_cache: impl FnMut(Option<Duration>)) -> Result<(String, bool)> {
         match self {
             Backend::Kube(k) => {
                 k.create(&crate::job::spec(job, k.cache_host_path())).await?;
-                Ok(job.name.into())
+                Ok((job.name.into(), false))
             }
             Backend::Modal(m) => m.create(job).await,
-            Backend::Ssh(s) => s.create(job).await,
+            Backend::Ssh(s) => Ok((s.create(job, on_cache).await?, false)),
         }
     }
 

@@ -163,9 +163,15 @@ an assigned node until the next poll sees it assigned or running. Job creation a
 image pulls) count as `start`, which can appear on both sides of a queue wait. Short waits between polls may not
 be observed.
 
-Copying the worktree into the job is three phases, for `run` and `warm`. `upload` covers starting the remote setup
-and transferring the Git bundle, `checkout` checks it out, and `toolchain` runs `rustup toolchain install`; it
-appears only when the checkout has a `rust-toolchain.toml`.
+`upload` covers starting remote setup and transferring the Git bundle. `checkout` checks it out. `cache_restore`
+measures cache setup separately where observed; it does not imply a cache hit. `toolchain` runs `rustup toolchain
+install` when the checkout has a `rust-toolchain.toml`.
+
+`first_output_ms` measures from run start to the first observed command stdout or stderr across retries. Setup and
+transport messages don't count. Silent commands and older records have no sample. `attempts` separates retries,
+including worker identity, requested resources and client-observed checkout, cache and execution intervals.
+Where GNU time is available, `observed` reports user and system CPU time in milliseconds and peak RSS in bytes,
+not total container memory. Missing measurements are `null`, not zero.
 
 If a client disappears without recording an outcome, the next offload command marks the run `interrupted`. Its finish
 timestamp is when offload detected the interruption; the total duration and exit code are unknown. This does not confirm
@@ -173,7 +179,7 @@ that the remote job stopped. An unresolved destination appears as `null`.
 
 The SQLite database is private to the local user at `$XDG_STATE_HOME/offload/runs.sqlite3` (default:
 `~/.local/state/offload/runs.sqlite3`). It records the executable basename, repository name, local worktree path and
-logical destination, and the remote job name while a limited slot is reserved. It does not record command arguments,
+logical destination, job and target identifiers, worker, warm base and resource measurements. It does not record command arguments,
 environment variables, output, or full Git remote URLs. If offload can't write state, it warns and continues only
 for destinations without limits.
 

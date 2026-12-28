@@ -730,6 +730,7 @@ pub fn qualify_image(registry: &str, image: &str) -> String {
 
 /// The last path segment of an origin URL without `.git`.
 pub fn repo_name(origin: &str) -> Option<String> {
+    let origin = if origin.contains("://") { origin.split(['?', '#']).next()? } else { origin };
     let trimmed = origin.trim().trim_end_matches('/');
     let last = trimmed.rsplit(['/', ':']).next()?;
     let name = last.strip_suffix(".git").unwrap_or(last);
@@ -851,6 +852,7 @@ mod tests {
         assert_eq!(repo_name("git@github.com:acme/widget.git").as_deref(), Some("widget"));
         assert_eq!(repo_name("https://github.com/acme/widget").as_deref(), Some("widget"));
         assert_eq!(repo_name("https://github.com/acme/widget.git/\n").as_deref(), Some("widget"));
+        assert_eq!(repo_name("https://github.com/acme/widget.git?key=private#fragment").as_deref(), Some("widget"));
         assert_eq!(repo_name(""), None);
     }
 
